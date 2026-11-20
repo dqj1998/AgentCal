@@ -5,6 +5,8 @@ db_path = "agentcal.db"
 artifacts_dir = "artifacts"
 poll_interval_s = 60
 missed_policy = "run_late"
+# A modified event whose start is still in the past never re-runs once ingested.
+skip_past_reruns = true
 grace_s = 600
 lease_ttl_s = 90
 heartbeat_s = 15
@@ -38,20 +40,52 @@ model_slm = "qwen2.5:3b"
 model_vision = "qwen2.5vl:7b"
 price_in_per_1k = 0.0
 price_out_per_1k = 0.0
+# Marketing copy uses an OpenAI-compatible endpoint; leave empty to fail closed.
+# OpenRouter example: base_url = "https://openrouter.ai/api/v1", model = "deepseek/deepseek-v4.1-flash-1017"
+copywrite_base_url = ""
+copywrite_model = ""
+copywrite_key_name = "copywrite_key"   # env AGENTCAL_COPYWRITE_KEY, else Keychain account
+copywrite_timeout_s = 180.0
+# Per-1k-token prices feed llm_calls.cost_usd and the daily alert.
+copywrite_price_in_per_1k = 0.0
+copywrite_price_out_per_1k = 0.0
 
 [agents.security-scan]
 domains = ["127.0.0.1", "intranet.example"]
 
-[agents.x-publisher]
+# Role agent: generates outlet-specific copy, then publishes through one outlet.
+# outlets = default fan-out when a task does not name them; omit to require explicit ones.
+# Attachments on the calendar event are downloaded via Drive; OAuth needs drive.readonly.
+[agents.marketing]
+outlets = ["x", "linkedin", "medium", "telegraph", "devto", "note"]
+
+[outlets.x]
 domains = ["x.com"]
+# Copy language defaults to English (note.com defaults to Japanese).
+# Set language = "ja" here, or put "language" in the task intent, to override it.
 
-# 多站点：按 intent.site 或 prompt 里的域名选择规格；不写则用顶层 spec（x.com）
-# [agents.x-publisher.sites.medium]
-# compose_url = "https://medium.com/new-story"
-# text_selector = "div[contenteditable='true']"
-# publish_selector = "button[data-testid='publishButton']"
-# confirm_selector = "a[href*='/p/']"
-# max_chars = 20000
+[outlets.linkedin]
+domains = ["linkedin.com"]
+# compose_url, text_selector, publish_selector and file_selector override the builtin spec.
 
-[agents.blogger]
+[outlets.medium]
+domains = ["medium.com"]
+
+[outlets.blogger]
 domains = ["blogger.com", "blogspot.com"]
+
+[outlets.devto]
+domains = ["dev.to"]
+tags = ["ai", "agents", "architecture", "automation"]
+# canonical_url overrides the Medium original per outlet; a task intent value wins.
+
+[outlets.note]
+domains = ["note.com", "editor.note.com"]
+
+# [outlets.telegraph]
+# author_name = "AgentCal"
+# telegraph_token = "..."            # or Keychain account telegraph_token
+# image_fallback = "text"            # text = publish without images when upload fails; required = fail
+
+# [outlets.hashnode]
+# publication_id = "..."             # provider requires a Pro plan since 2026-05-13

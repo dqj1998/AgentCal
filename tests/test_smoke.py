@@ -48,6 +48,7 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(prompt, "publish weekly note")
         self.assertIn("state: success", log)
         self.assertEqual(event["colorId"], "10")
+        self.assertEqual(event["summary"], "ac: weekly note")
 
         second = supervisor.tick_once()
         self.assertGreaterEqual(second.poll["skipped_self"], 1)

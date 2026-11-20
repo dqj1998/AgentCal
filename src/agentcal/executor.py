@@ -28,6 +28,7 @@ class Executor:
         clock,
         runner=None,
         vault=None,
+        attachment_fetcher=None,
     ):
         self.conn = conn
         self.cfg = cfg
@@ -35,6 +36,7 @@ class Executor:
         self.clock = clock
         self.runner = runner or WorkerRunner()
         self.vault = vault
+        self.attachment_fetcher = attachment_fetcher
         self.artifacts_dir = Path(cfg.core.artifacts_dir)
 
     # ------------------------------------------------------------------ public
@@ -49,15 +51,15 @@ class Executor:
         return done
 
     def local_runner(self) -> LocalRunner:
-        from .agents import REGISTRY
-
-        return LocalRunner({name: cls({}) for name, cls in REGISTRY.items()})
+        return LocalRunner()
 
     # ----------------------------------------------------------------- internals
     def _needs_profile(self, task: sqlite3.Row) -> bool:
-        from .agents import NEEDS_PROFILE
+        from .agents.outlets import outlet_needs_profile
 
-        return (task["agent"] or "") in NEEDS_PROFILE
+        if (task["agent"] or "") != "marketing":
+            return False
+        return outlet_needs_profile(task["outlet"] or "")
 
     def _run(self, run: sqlite3.Row) -> None:
         task = self.conn.execute("SELECT * FROM tasks WHERE id=?", (run["task_id"],)).fetchone()
@@ -94,23 +96,53 @@ class Executor:
                 self.fsm.fail(run["id"], "policy", "intent_unreadable")
                 return
 
+        materialized = {"source_text": "", "images": [], "skipped": []}
+        attachments = intent.get("attachments") or []
+        if attachments and self.attachment_fetcher is not None:
+            try:
+                materialized = self.attachment_fetcher.materialize(attachments, run["id"])
+            except AgentError as exc:
+                self.fsm.fail(run["id"], exc.error_class, str(exc))
+                return
+            except Exception as exc:  # noqa: BLE001 - an attachment failure must fail only this run
+                self.fsm.fail(run["id"], "transient", f"attachment:{type(exc).__name__}")
+                return
+
+        agent_name = task["agent"] or "noop"
+        outlet = task["outlet"] if "outlet" in task.keys() else None
+        if agent_name == "marketing" and outlet:
+            from .agents.outlets import outlet_domains
+
+            outlet_spec = dict(self.cfg.outlets.get(outlet) or {})
+            domains = list(outlet_domains(outlet, outlet_spec))
+        else:
+            outlet_spec = {}
+            domains = list(domains_for(agent_name, self.cfg))
+
         request = {
             "run_id": run["id"],
-            "agent": task["agent"] or "noop",
+            "agent": agent_name,
             "task": {
                 "id": task["id"],
                 "title": task["title"],
                 "agent": task["agent"],
+                "outlet": outlet,
                 "event_id": task["event_id"],
                 "prompt": intent.get("prompt", ""),
                 "intent": intent,
+                "source_text": materialized["source_text"],
+                "images": materialized["images"],
+                "media": materialized.get("media") or materialized["images"],
             },
             "settings": {
-                "allowed_domains": list(domains_for(task["agent"], self.cfg)),
-                "sites": {
-                    name: dict(spec)
-                    for name, spec in (self.cfg.agents.get(task["agent"]).sites
-                                       if task["agent"] in self.cfg.agents else {}).items()
+                "allowed_domains": domains,
+                "outlet": {"name": outlet, "spec": outlet_spec} if outlet else None,
+                "outlets": {name: dict(spec) for name, spec in self.cfg.outlets.items()},
+                "copywrite": {
+                    "base_url": self.cfg.llm.copywrite_base_url,
+                    "model": self.cfg.llm.copywrite_model,
+                    "key_name": self.cfg.llm.copywrite_key_name,
+                    "timeout_s": self.cfg.llm.copywrite_timeout_s,
                 },
                 "max_actions_per_min_per_domain": self.cfg.policy.max_actions_per_min_per_domain,
                 "artifacts_dir": str(self.artifacts_dir),
@@ -145,6 +177,8 @@ class Executor:
                             self._artifact(run["id"], "publish_intent", payload)
                     elif state == "done":
                         self._finish_step(run["id"], idx, "done", output_ref=event.get("output_ref"))
+                        if event.get("output_ref") and self._step_kind(run["id"], idx) == "generate":
+                            self._record_copywrite(run["id"], str(event["output_ref"]))
                     elif state == "failed":
                         self._finish_step(
                             run["id"], idx, "failed", error_class=event.get("error_class")
@@ -206,6 +240,43 @@ class Executor:
             "WHERE run_id=? AND idx=?",
             (state, output_ref, error_class, iso(self.clock()), run_id, idx),
         )
+
+    def _record_copywrite(self, run_id: str, path: str) -> None:
+        artifact = Path(path)
+        try:
+            payload = json.loads(artifact.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            log.warning("copywrite artifact unreadable: %s", path)
+            return
+        if payload.get("usage_recorded"):
+            return
+        prompt_tokens = int(payload.get("prompt_tokens") or 0)
+        completion_tokens = int(payload.get("completion_tokens") or 0)
+        cost = (
+            prompt_tokens / 1000 * self.cfg.llm.copywrite_price_in_per_1k
+            + completion_tokens / 1000 * self.cfg.llm.copywrite_price_out_per_1k
+        )
+        self.conn.execute(
+            "INSERT INTO llm_calls(id, run_id, route, model, prompt_tokens, completion_tokens, "
+            "cost_usd, latency_ms, schema_ok, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                uuid.uuid4().hex[:16],
+                run_id,
+                "copywrite",
+                str(payload.get("model") or ""),
+                prompt_tokens,
+                completion_tokens,
+                cost,
+                int(payload.get("latency_ms") or 0),
+                1,
+                iso(self.clock()),
+            ),
+        )
+        payload["usage_recorded"] = True
+        try:
+            artifact.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            log.warning("copywrite artifact not annotated: %s", path)
 
     def _artifact(self, run_id: str, kind: str, payload: bytes) -> str:
         directory = self.artifacts_dir / run_id

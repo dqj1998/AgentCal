@@ -5,7 +5,16 @@ A local-first, privacy-focused AI Agent platform driven purely by Google Calenda
 ## Status: MVP (M0-M3) implemented
 
 Design baseline: `AgentCal 平台架构设计方案 v4.0.md` in the project root (one level up, next to the v3.0 PDF).
-91 tests, stdlib `unittest`, no network required for the suite.
+271 tests, stdlib `unittest`, no network required for the suite.
+
+Calendar items carry an `ac` marker. Intake accepts `[ac]`, `(ac)`, `ac:`, `ac)`, `【ac】` and similar
+forms, strips it from the task title, and projection rewrites the summary to the canonical `ac: <title>`.
+
+Agents are split by business role (`marketing`, `security-scan`, `noop`). Publishing targets
+(X, Bluesky, Medium, LinkedIn, Blogger, Telegraph, Hashnode, dev.to, note) are **outlets** - tools a
+role agent uses, not agents themselves. X publishes a thread when the copy separates posts with
+`---`. One task targets exactly one outlet so a retry never republishes a platform that already
+succeeded.
 
 | Area | State |
 |---|---|
@@ -27,11 +36,15 @@ Design baseline: `AgentCal 平台架构设计方案 v4.0.md` in the project root
 | Vision grounding (a11y-first, DPR/scroll conversion) | done |
 | OAuth login (loopback + PKCE, Keychain store, transparent refresh) | done |
 | Playwright adapter + humanized session (typing plan, hover, vision fallback) | done (CDP mode needs no browser download) |
-| `x-publisher` agent: declarative per-site steps (goto/click/type/verify/wait) | done |
-| Built-in site specs: X, Bluesky, Medium, LinkedIn | done (Medium/LinkedIn selectors need one live calibration) |
-| `telegraph` agent (HTTP API, no browser) | done |
-| `blogger` agent (iframe `execCommand` body, pointer-event publish, text confirm) | done (selector calibration on first run) |
-| `hashnode` agent (GraphQL) | implemented; **blocked by provider** — free API retired 2026-05-13, Pro plan required |
+| `marketing` agent: outlet-aware copy generation, sealed copy artifact, auto-publish | done |
+| Marketing copy language: English by default, Japanese for note.com, task intent `language` or an explicit request in the brief wins | done |
+| Outlet fan-out: one command -> one task per outlet, `idem_key` suffixed per outlet | done |
+| Marketing copy route: OpenRouter `deepseek/deepseek-v4.1-flash-1017` | done; key in Keychain `copywrite_key` |
+| Calendar attachments: Drive text + images -> run artifacts -> copy source | done; needs `drive.readonly` (re-run `auth login`) |
+| Outlets: X, Bluesky, Medium, LinkedIn (declarative browser steps) | done (selectors and image file inputs need one live calibration) |
+| Outlets: Telegraph (HTTP API), Blogger (iframe `execCommand`), Hashnode (GraphQL) | done (Blogger selectors need first-run calibration) |
+| Copywrite route over an OpenAI-compatible endpoint (`llm.copywrite_*`) | done; endpoint must be configured |
+| Hashnode outlet | implemented; **blocked by provider** - free API retired 2026-05-13, Pro plan required |
 
 Domain allowlists are per agent in `[agents.<name>] domains = [...]`; an agent without that section falls back to
 `[policy].allowed_domains` (empty = deny). `security-scan` and `x-publisher` therefore cannot borrow each other's scope.
@@ -47,8 +60,10 @@ instance can belong to another tool. `playwright install chromium` is only neede
 
 Not implemented / not verified:
 
+- `dev` agent: deferred by decision on 2026-11-19; marketing and outlets came first.
 - Multi-account profiles (decision D6: single profile).
-- Live runs against a third-party site: the driver and agent are exercised through a fake page, not a real signed-in account.
+- Live runs against a third-party site: the driver and outlets are exercised through a fake page and a local HTTP stub. Medium's draft-to-publish path, the X thread composer, dev.to's title/body/tags/cover fill and note's draft save were smoke-tested against real signed-in accounts; dev.to and note publish clicks were not re-executed (both publish immediately). X/LinkedIn media file-input selectors remain best-effort.
+- Drive attachments: an existing OAuth token predates `drive.readonly`; reissue it with `auth login` before a task with attachments can run.
 
 ## Quickstart (offline, no Google or Telegram needed)
 
@@ -78,7 +93,7 @@ cat artifacts/run_*/scan-*.json
 | Command | Purpose |
 |---|---|
 | `init-db` | create/migrate `agentcal.db` |
-| `add-task TEXT [--agent NAME] [--target URL] [--due ISO]` | enqueue a task locally |
+| `add-task TEXT [--agent NAME] [--outlet NAME] [--target URL] [--due ISO] [--language CODE]` | enqueue a task locally |
 | `tick --once [--offline] [--local] [--llm]` | one supervisor cycle (poll -> apply -> execute -> project -> notify) |
 | `serve [--offline] [--llm] [--poll-timeout N]` | long-running loop |
 | `status` | task states, pending approvals, outbox sizes |
@@ -94,6 +109,7 @@ cat artifacts/run_*/scan-*.json
 | `AGENTCAL_ACCESS_TOKEN` | calendar polling without OAuth (temporary; prefer `auth login`) |
 | `AGENTCAL_TELEGRAM_TOKEN` | Telegram control plane |
 | `AGENTCAL_LLM_BASE` | LLM router (Ollama-compatible, default `http://127.0.0.1:11434`) |
+| `AGENTCAL_COPYWRITE_KEY` | marketing copy endpoint auth (else Keychain `copywrite_key`) |
 | `AGENTCAL_WHISPER_MODEL` | voice intake (requires `whisper-cli` and `ffmpeg`) |
 
 Keychain setup:
@@ -101,6 +117,7 @@ Keychain setup:
 ```bash
 security add-generic-password -s agentcal -a vault -w <hex-32-bytes>
 security add-generic-password -s agentcal -a hmac  -w <hex-32-bytes>
+security add-generic-password -s agentcal -a copywrite_key -w <openrouter-api-key>
 ```
 
 ## Layout
@@ -111,12 +128,14 @@ src/agentcal/
   envelope.py policy.py vault.py secrets.py
   calendar_client.py poller.py projector.py
   fsm.py scheduler.py executor.py supervisor.py notifier.py telegram.py
+  attachments.py                               # Drive files -> run artifacts
   runner/     protocol.py worker.py rpc.py     # subprocess isolation
-  agents/     noop.py security_scan.py         # agent registry
-  llm/        router.py schemas.py calibrate.py
+  agents/     noop.py security_scan.py marketing.py   # role registry
+  agents/outlets/  declarative.py blogger.py telegraph.py hashnode.py devto.py note.py
+  llm/        router.py copywrite.py schemas.py calibrate.py
   browser/    profile.py humanizer.py grounding.py vision.py
   voice.py cli.py
-tests/                                          # 91 tests
+tests/                                          # 271 tests
 docs/adr/                                       # 0001 truth source, 0002 envelope, 0003 CDP
 ```
 

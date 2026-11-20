@@ -1,14 +1,15 @@
-"""Blogger publishing: iframe body via execCommand, pointer-event publish, text confirm."""
+"""Blogger outlet: iframe body via execCommand, pointer-event publish, text confirm."""
 from __future__ import annotations
 
 import html
 import json
-from urllib.parse import urlparse
 
-from ..browser.driver import BrowserSession
-from ..runner.protocol import Agent, AgentError, Step
+from ...browser.driver import BrowserSession
+from ...runner.protocol import AgentError, Step
+from ..domains import check_domain
+from .base import Outlet, first_line_title
 
-DEFAULT_SPEC = {"blog_id": "1526695234663545459"}
+DEFAULT_BLOG_ID = "1526695234663545459"
 
 NEW_POST = "div:has-text('\u65b0\u3057\u3044\u6295\u7a3f'), div:has-text('New post')"
 TITLE = "input[aria-label='\u30bf\u30a4\u30c8\u30eb'], input[aria-label='Title']"
@@ -37,9 +38,9 @@ FIRE_CONFIRM = """(() => {
 
 
 def make_session(settings: dict) -> BrowserSession:
-    from ..browser.driver import connect
+    from ...browser.driver import connect
 
-    browser = settings.get("browser", {})
+    browser = settings.get("browser") or {}
     page, handle = connect(
         mode=browser.get("mode", "cdp"),
         cdp_endpoint=browser.get("cdp_endpoint", "http://127.0.0.1:9222"),
@@ -56,22 +57,19 @@ def as_html(text: str) -> str:
     return body or "<p></p>"
 
 
-class BloggerAgent(Agent):
+class BloggerOutlet(Outlet):
     name = "blogger"
+    needs_profile = True
+    max_chars = 20000
+    content_format = "text"
 
-    def __init__(self, settings: dict | None = None):
+    def __init__(self, name: str = "blogger", spec: dict | None = None, settings: dict | None = None):
         self.settings = settings or {}
-        self.spec = {**DEFAULT_SPEC, **(self.settings.get("blogger") or {})}
-        self._session = None
-        self._title = ""
-        self._text = ""
+        self.spec = {"blog_id": DEFAULT_BLOG_ID, **(spec or {})}
+        self._session: BrowserSession | None = None
 
     def steps(self, task: dict) -> list[Step]:
         self._check_domain()
-        self._title = (task.get("title") or "AgentCal").strip()[:200]
-        self._text = (task.get("prompt") or "").strip()
-        if not self._text:
-            raise AgentError("policy", "empty_text")
         return [
             Step("goto", "https://www.blogger.com/blog/posts/" + str(self.spec["blog_id"])),
             Step("click", NEW_POST),
@@ -86,6 +84,12 @@ class BloggerAgent(Agent):
 
     def perform(self, step: Step, ctx: dict) -> str | None:
         session = self._session_obj()
+        task = ctx.get("task") or {}
+        text = (ctx.get("content") or "").strip()
+        title, body = first_line_title(text, max_len=200)
+        if not title:
+            title = (ctx.get("title") or task.get("title") or "AgentCal").strip()[:200]
+            body = text
         if step.kind == "goto":
             session.goto(step.target or "")
             return None
@@ -99,9 +103,11 @@ class BloggerAgent(Agent):
                 return None
             return None
         if step.kind == "title":
-            session.type_into(step.target or TITLE, self._title)
+            session.type_into(step.target or TITLE, title)
             return None
         if step.kind == "body":
+            if not body:
+                raise AgentError("policy", "empty_text")
             result = session.evaluate(
                 """(() => {
   const f = [...document.querySelectorAll('iframe')].find(x => {
@@ -115,7 +121,7 @@ class BloggerAgent(Agent):
   d.execCommand('insertHTML', false, %s);
   return 'ok';
 })()"""
-                % json.dumps(as_html(self._text))
+                % json.dumps(as_html(body))
             )
             if result != "ok":
                 raise AgentError("human_required", "blogger_body_frame_missing")
@@ -130,12 +136,10 @@ class BloggerAgent(Agent):
         raise AgentError("policy", f"unknown_step:{step.kind}")
 
     def _check_domain(self) -> None:
-        from .domains import check_domain
-
         check_domain("https://www.blogger.com/", self.settings)
 
     def _session_obj(self) -> BrowserSession:
-        from ..browser.driver import DriverUnavailable
+        from ...browser.driver import DriverUnavailable
 
         if self._session is None:
             try:

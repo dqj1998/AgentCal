@@ -21,14 +21,15 @@ IS_TASK_SCHEMA = {
     "properties": {"is_task": {"type": "boolean"}},
 }
 
-ROUTE_SCHEMA = {
-    "type": "object",
-    "required": ["agent"],
-    "properties": {
-        "agent": {"type": "string", "enum": ["security-scan", "noop"]},
-        "confidence": {"type": "number"},
-    },
-}
+def route_schema(agents) -> dict:
+    return {
+        "type": "object",
+        "required": ["agent"],
+        "properties": {
+            "agent": {"type": "string", "enum": sorted(agents)},
+            "confidence": {"type": "number"},
+        },
+    }
 
 
 class LlmUnavailable(RuntimeError):
@@ -53,12 +54,19 @@ class LlmRouter:
         clock=None,
         base_url: str | None = None,
         samples: int = 3,
+        agents=None,
     ):
         self.client = client
         self.cfg = cfg
         self.conn = conn
         self.clock = clock
         self.samples = max(samples, 1)
+        if agents is None:
+            from ..agents import REGISTRY
+
+            agents = tuple(REGISTRY)
+        self.agents = tuple(sorted(set(agents)))
+        self.route_schema = route_schema(self.agents)
         self.base_url = (base_url or cfg.llm.proxy).rstrip("/")
         if self.base_url.endswith("/v1"):
             self.base_url = self.base_url[: -len("/v1")]
@@ -82,10 +90,15 @@ class LlmRouter:
         route, conf_b = self._ask(
             self.cfg.llm.model_slm,
             [
-                {"role": "system", "content": "Pick the agent for this request. Reply JSON only."},
+                {
+                    "role": "system",
+                    "content": "Pick the agent for this request from "
+                    + ", ".join(self.agents)
+                    + ". Reply JSON only.",
+                },
                 question,
             ],
-            ROUTE_SCHEMA,
+            self.route_schema,
             lambda obj: obj.get("agent"),
             route="task_route",
         )

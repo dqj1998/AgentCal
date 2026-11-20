@@ -261,6 +261,7 @@ class TelegramChannel:
         parsed = {
             "title": text[:1024],
             "agent": agent,
+            "outlets": None,
             "prompt": text,
             "due_at": now_s,
             "calendar_id": None,
@@ -287,9 +288,13 @@ class TelegramChannel:
     def _domains_text(self) -> str:
         from .policy import trusted_domains
 
+        from .agents.outlets import outlet_domains
+
         lines = ["\u5df2\u4fe1\u4efb\uff08\u6c38\u4e45\uff09\uff1a" + (", ".join(trusted_domains(self.conn)) or "\u65e0")]
         for name, spec in self.cfg.agents.items():
             lines.append("- " + name + ": " + (", ".join(spec.domains) or "\u65e0"))
+        for name, spec in self.cfg.outlets.items():
+            lines.append("- outlet " + name + ": " + (", ".join(outlet_domains(name, spec)) or "\u65e0"))
         return chr(10).join(lines)
 
     def _status_text(self) -> str:

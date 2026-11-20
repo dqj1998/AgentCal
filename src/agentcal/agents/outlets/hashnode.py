@@ -1,11 +1,12 @@
-"""Hashnode publishing through its GraphQL API (personal access token in Keychain)."""
+"""Hashnode outlet: publishing through its GraphQL API (personal access token in Keychain)."""
 from __future__ import annotations
 
 import httpx
 
-from .. import secrets
-from ..http import make_client as _http_client
-from ..runner.protocol import Agent, AgentError, Step
+from ... import secrets
+from ...http import make_client as _http_client
+from ...runner.protocol import AgentError, Step
+from .base import Outlet, first_line_title
 
 API = "https://gql.hashnode.com"
 
@@ -16,19 +17,20 @@ PUBLISH = """mutation Publish($input: PublishPostInput!) {
 }"""
 
 
-class HashnodeAgent(Agent):
+class HashnodeOutlet(Outlet):
     name = "hashnode"
+    max_chars = 20000
+    content_format = "markdown"
 
-    def __init__(self, settings: dict | None = None):
+    def __init__(self, name: str = "hashnode", spec: dict | None = None, settings: dict | None = None):
+        spec = spec or {}
         self.settings = settings or {}
-        self.token = self.settings.get("hashnode_token") or secrets.get_text("hashnode_token")
-        self.publication_id: str | None = self.settings.get("publication_id")
+        self.token = spec.get("hashnode_token") or secrets.get_text("hashnode_token")
+        self.publication_id: str | None = spec.get("publication_id")
 
     def steps(self, task: dict) -> list[Step]:
         if not self.token:
             raise AgentError("policy", "hashnode_token_missing")
-        if not (task.get("prompt") or "").strip():
-            raise AgentError("policy", "empty_text")
         return [Step("publication"), Step("publish")]
 
     def perform(self, step: Step, ctx: dict) -> str | None:
@@ -36,7 +38,11 @@ class HashnodeAgent(Agent):
             self.publication_id = self.publication_id or self._first_publication()
             return self.publication_id
         if step.kind == "publish":
-            return self._publish(ctx["task"])
+            task = ctx.get("task") or {}
+            text = (ctx.get("content") or "").strip()
+            if not text:
+                raise AgentError("policy", "empty_text")
+            return self._publish(task, text)
         raise AgentError("policy", f"unknown_step:{step.kind}")
 
     def _graphql(self, query: str, variables: dict | None = None) -> dict:
@@ -45,7 +51,7 @@ class HashnodeAgent(Agent):
             response = client.post(
                 API,
                 json={"query": query, "variables": variables or {}},
-                headers={"Authorization": self.token},
+                headers={"Authorization": self.token or ""},
                 timeout=60,
             )
         except httpx.HTTPError as exc:
@@ -75,13 +81,15 @@ class HashnodeAgent(Agent):
         data = self._graphql(ME)
         edges = (((data.get("me") or {}).get("publications") or {}).get("edges") or [])
         if not edges:
-            return self.settings.get("publication_id")
+            return self.publication_id
         return edges[0]["node"]["id"]
 
-    def _publish(self, task: dict) -> str:
-        title = (task.get("title") or "AgentCal").strip()[:200]
-        text = (task.get("prompt") or "").strip()
-        payload = {"title": title, "contentMarkdown": text}
+    def _publish(self, task: dict, text: str) -> str:
+        title, body = first_line_title(text, max_len=200)
+        if not title:
+            title = (task.get("title") or "AgentCal").strip()[:200]
+            body = text
+        payload = {"title": title, "contentMarkdown": body}
         if self.publication_id:
             payload["publicationId"] = self.publication_id
         data = self._graphql(PUBLISH, {"input": payload})

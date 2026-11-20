@@ -24,6 +24,7 @@ DEFAULT_SCOPES = (
     "https://www.googleapis.com/auth/calendar.events",
     "https://www.googleapis.com/auth/calendar.readonly",
     "https://www.googleapis.com/auth/calendar.settings.readonly",
+    "https://www.googleapis.com/auth/drive.readonly",
 )
 
 

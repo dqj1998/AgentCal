@@ -14,6 +14,7 @@ class CoreConfig:
     artifacts_dir: str = "artifacts"
     poll_interval_s: int = 60
     missed_policy: str = "run_late"  # run_late | ask
+    skip_past_reruns: bool = True
     grace_s: int = 600
     lease_ttl_s: int = 90
     heartbeat_s: int = 15
@@ -37,7 +38,7 @@ class AgentConfig:
 
     domains: tuple[str, ...] = ()
     actions: tuple[str, ...] = ()
-    sites: dict[str, dict] = field(default_factory=dict)
+    outlets: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,12 @@ class LlmConfig:
     model_vision: str = "qwen2.5vl:7b"
     price_in_per_1k: float = 0.0
     price_out_per_1k: float = 0.0
+    copywrite_base_url: str = ""
+    copywrite_model: str = ""
+    copywrite_key_name: str = "copywrite_key"
+    copywrite_timeout_s: float = 60.0
+    copywrite_price_in_per_1k: float = 0.0
+    copywrite_price_out_per_1k: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -74,6 +81,7 @@ class AppConfig:
     llm: LlmConfig = field(default_factory=LlmConfig)
     auth: AuthConfig = field(default_factory=AuthConfig)
     agents: dict[str, AgentConfig] = field(default_factory=dict)
+    outlets: dict[str, dict] = field(default_factory=dict)
     path: Path | None = None
 
     def to_public_dict(self) -> dict:
@@ -81,6 +89,7 @@ class AppConfig:
             "core": {"calendar_id": self.core.calendar_id, "missed_policy": self.core.missed_policy},
             "policy": {"allowed_domains": list(self.policy.allowed_domains)},
             "agents": {name: list(cfg.domains) for name, cfg in self.agents.items()},
+            "outlets": {name: list(spec.get("domains", ())) for name, spec in self.outlets.items()},
             "browser": {"mode": self.browser.mode},
         }
 
@@ -88,7 +97,7 @@ class AppConfig:
 def _core(raw: dict) -> CoreConfig:
     allowed = {
         "calendar_id", "owner_email", "db_path", "artifacts_dir", "poll_interval_s",
-        "missed_policy", "grace_s", "lease_ttl_s", "heartbeat_s", "max_attempts",
+        "missed_policy", "skip_past_reruns", "grace_s", "lease_ttl_s", "heartbeat_s", "max_attempts",
         "calendar_enabled", "default_agent", "profile_wait_s",
     }
     return CoreConfig(**{k: v for k, v in raw.items() if k in allowed})
@@ -100,7 +109,7 @@ def _agents(raw: dict) -> dict[str, AgentConfig]:
         out[name] = AgentConfig(
             domains=tuple(section.get("domains", ())),
             actions=tuple(section.get("actions", ())),
-            sites={k: dict(v) for k, v in (section.get("sites") or {}).items()},
+            outlets=tuple(section.get("outlets", ())),
         )
     return out
 
@@ -116,5 +125,6 @@ def load(path: str | Path) -> AppConfig:
         llm=LlmConfig(**raw.get("llm", {})),
         auth=AuthConfig(**raw.get("auth", {})),
         agents=_agents(raw.get("agents", {})),
+        outlets={name: dict(section) for name, section in (raw.get("outlets") or {}).items()},
         path=p,
     )

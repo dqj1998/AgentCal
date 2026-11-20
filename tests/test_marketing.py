@@ -1,0 +1,171 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import agentcal.agents.marketing as marketing
+from agentcal.agents.marketing import MarketingAgent
+from agentcal.agents.outlets.base import Outlet
+from agentcal.runner.protocol import AgentError, Step
+
+
+class FakeOutlet(Outlet):
+    name = "fake"
+    max_chars = 20
+    content_format = "plain"
+
+    def __init__(self):
+        self.seen = []
+
+    def steps(self, task):
+        return [Step("emit", "ok")]
+
+    def perform(self, step, ctx):
+        self.seen.append(ctx)
+        return "https://example.test/" + ctx["content"]
+
+
+class NoteOutlet(FakeOutlet):
+    name = "note"
+
+
+class FakeWriter:
+    calls: list = []
+
+    def __init__(self, settings):
+        self.settings = settings
+
+    def write(self, **kwargs):
+        FakeWriter.calls.append(kwargs)
+        return {
+            "text": "hello copy",
+            "model": "fake-model",
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "latency_ms": 7,
+        }
+
+
+class MarketingTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.outlet = FakeOutlet()
+        self.original_outlet = marketing.build_outlet
+        marketing.build_outlet = lambda name, spec, settings: self.outlet
+        self.addCleanup(setattr, marketing, "build_outlet", self.original_outlet)
+        self.original_writer = marketing.Copywriter
+        marketing.Copywriter = FakeWriter
+        self.addCleanup(setattr, marketing, "Copywriter", self.original_writer)
+        FakeWriter.calls = []
+        self.settings = {
+            "artifacts_dir": str(self.tmp),
+            "outlet": {"name": "fake", "spec": {"max_chars": 20}},
+            "copywrite": {"base_url": "http://llm/v1", "model": "fake-model"},
+        }
+        self.agent = MarketingAgent(self.settings)
+        self.task = {"id": "tsk_1", "title": "T", "prompt": "write a post", "intent": {"outlet": "fake"}}
+
+    def _run(self):
+        steps = self.agent.steps(self.task)
+        return [self.agent.perform(step, {"task": self.task, "settings": self.settings}) for step in steps]
+
+    def test_steps_generate_then_delegate(self):
+        kinds = [step.kind for step in self.agent.steps(self.task)]
+        self.assertEqual(kinds, ["generate", "emit"])
+
+    def test_generate_seals_copy_and_publish_reads_it(self):
+        results = self._run()
+        path = Path(results[0])
+        self.assertTrue(path.exists())
+        payload = json.loads(path.read_text())
+        self.assertEqual(payload["text"], "hello copy")
+        self.assertEqual(payload["outlet"], "fake")
+        self.assertEqual(payload["language"], "en")
+        self.assertEqual(results[1], "https://example.test/hello copy")
+        self.assertEqual(self.outlet.seen[0]["content"], "hello copy")
+        self.assertEqual(FakeWriter.calls[0]["max_chars"], 20)
+        self.assertEqual(FakeWriter.calls[0]["outlet"], "fake")
+        self.assertEqual(FakeWriter.calls[0]["language"], "en")
+
+    def test_note_defaults_to_japanese(self):
+        self.outlet = NoteOutlet()
+        results = self._run()
+        self.assertEqual(FakeWriter.calls[0]["language"], "ja")
+        self.assertEqual(json.loads(Path(results[0]).read_text())["language"], "ja")
+
+    def test_explicit_task_language_overrides_the_outlet_default(self):
+        self.task["intent"]["language"] = "zh"
+        results = self._run()
+        self.assertEqual(FakeWriter.calls[0]["language"], "zh")
+        self.assertEqual(json.loads(Path(results[0]).read_text())["language"], "zh")
+
+    def test_source_and_media_reach_writer_and_outlet(self):
+        self.task["source_text"] = "attached body"
+        images = [{"path": "/tmp/cover.jpg", "mime": "image/jpeg", "title": "cover"}]
+        media = images + [{"path": "/tmp/clip.mp4", "mime": "video/mp4", "title": "clip"}]
+        self.task["images"] = images
+        self.task["media"] = media
+        results = self._run()
+        self.assertEqual(FakeWriter.calls[0]["source"], "attached body")
+        self.assertEqual(self.outlet.seen[0]["images"], images)
+        self.assertEqual(self.outlet.seen[0]["media"], media)
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertEqual(payload["source_chars"], len("attached body"))
+
+    def test_retry_reuses_sealed_copy(self):
+        self._run()
+        second = MarketingAgent(self.settings)
+        steps = second.steps(self.task)
+        second.perform(steps[0], {"task": self.task, "settings": self.settings})
+        self.assertEqual(len(FakeWriter.calls), 1)
+
+    def test_missing_outlet_is_policy_error(self):
+        agent = MarketingAgent({"artifacts_dir": str(self.tmp)})
+        with self.assertRaises(AgentError) as ctx:
+            agent.steps({"prompt": "x", "intent": {}})
+        self.assertEqual(ctx.exception.error_class, "policy")
+        self.assertIn("no_outlet", str(ctx.exception))
+
+    def test_empty_prompt_is_policy_error(self):
+        with self.assertRaises(AgentError) as ctx:
+            self.agent.steps({"id": "t", "prompt": "  ", "intent": {"outlet": "fake"}})
+        self.assertEqual(ctx.exception.error_class, "policy")
+
+    def test_corrupt_artifact_is_transient(self):
+        self._run()
+        path = next((self.tmp / "copy").glob("*.json"))
+        path.write_text("not json")
+        agent = MarketingAgent(self.settings)
+        step = agent.steps(self.task)[0]
+        with self.assertRaises(AgentError) as ctx:
+            agent.perform(step, {"task": self.task, "settings": self.settings})
+        self.assertEqual(ctx.exception.error_class, "transient")
+
+    def test_outlet_measure_drives_the_length_check(self):
+        self.outlet.measure = lambda text: len(text) * 2
+
+        class Writer(FakeWriter):
+            def write(self, **kwargs):
+                FakeWriter.calls.append(kwargs)
+                return {"text": "x" * 11, "model": "m", "prompt_tokens": 1, "completion_tokens": 1}
+
+        marketing.Copywriter = Writer
+        agent = MarketingAgent(self.settings)
+        with self.assertRaises(AgentError) as ctx:
+            agent.perform(agent.steps(self.task)[0], {"task": self.task, "settings": self.settings})
+        self.assertEqual(ctx.exception.error_class, "policy")
+        self.assertIn("text_too_long:22>20", str(ctx.exception))
+        self.assertEqual(FakeWriter.calls[0]["max_chars"], 20)
+        self.assertIs(FakeWriter.calls[0]["measure"], self.outlet.measure)
+
+    def test_text_over_outlet_limit_blocks_generation(self):
+        class LongWriter(FakeWriter):
+            def write(self, **kwargs):
+                FakeWriter.calls.append(kwargs)
+                return {"text": "x" * 50, "model": "m", "prompt_tokens": 1, "completion_tokens": 1}
+
+        marketing.Copywriter = LongWriter
+        agent = MarketingAgent(self.settings)
+        with self.assertRaises(AgentError) as ctx:
+            agent.perform(agent.steps(self.task)[0], {"task": self.task, "settings": self.settings})
+        self.assertEqual(ctx.exception.error_class, "policy")

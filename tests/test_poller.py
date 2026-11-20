@@ -1,7 +1,9 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
+from agentcal.envelope import sign
 from agentcal.fsm import Fsm
 from agentcal.poller import CalendarPoller
 from agentcal.scheduler import Scheduler
@@ -45,6 +47,15 @@ class PollerTest(unittest.TestCase):
         self.assertEqual(self._count("tasks"), 1)
         self.assertEqual(self.scheduler.apply_commands(), 0)
 
+    def test_ac_marker_variants_are_stripped_from_task_title(self):
+        variants = ["[ac] weekly note", "ac: weekly note", "ac) weekly note", "(ac) weekly note"]
+        for index, summary in enumerate(variants):
+            self.cal.add(make_event(event_id=f"evt_ac_{index}", summary=summary))
+        self.poller.tick()
+        self.scheduler.apply_commands()
+        titles = [row["title"] for row in self.conn.execute("SELECT title FROM tasks ORDER BY title")]
+        self.assertEqual(titles, ["weekly note"] * len(variants))
+
     def test_t4_tampered_signature_is_rejected(self):
         self.cal.add(make_event(desc=description(env=envelope(tamper=True))))
         stats = self.poller.tick()
@@ -73,6 +84,57 @@ class PollerTest(unittest.TestCase):
         row = self.conn.execute("SELECT policy_verdict, parsed_json FROM commands").fetchone()
         self.assertEqual(row["policy_verdict"], "allow")
         self.assertIn('"agent": "noop"', row["parsed_json"])
+
+    def test_envelope_language_is_carried_into_the_command(self):
+        env = envelope()
+        env["language"] = "ja"
+        env.pop("sig", None)
+        self.cal.add(make_event(desc=description(env=sign(SECRET, env))))
+        self.poller.tick()
+        parsed = json.loads(
+            self.conn.execute("SELECT parsed_json FROM commands").fetchone()["parsed_json"]
+        )
+        self.assertEqual(parsed["language"], "ja")
+
+    def test_modified_past_event_is_not_reingested(self):
+        self.cal.add(make_event(start="2026-01-01T08:00:00Z", summary="past"))
+        self.poller.tick()
+        self.assertEqual(self._count("commands"), 1)
+
+        self.cal.add(make_event(start="2026-01-01T08:00:00Z", summary="past edited"))
+        stats = self.poller.tick()
+        self.assertEqual(stats.skipped_past, 1)
+        self.assertEqual(self._count("commands"), 1)
+        self.scheduler.apply_commands()
+        self.assertEqual(self._count("tasks"), 1)
+
+    def test_modified_future_event_is_reingested(self):
+        self.cal.add(make_event(start="2026-01-02T08:00:00Z", summary="future"))
+        self.poller.tick()
+        self.assertEqual(self._count("commands"), 1)
+
+        self.cal.add(make_event(start="2026-01-02T08:00:00Z", summary="future edited"))
+        stats = self.poller.tick()
+        self.assertEqual(stats.skipped_past, 0)
+        self.assertEqual(self._count("commands"), 2)
+
+    def test_first_ingestion_of_a_past_event_still_creates_a_command(self):
+        self.cal.add(make_event(start="2026-01-01T08:00:00Z", summary="never seen"))
+        stats = self.poller.tick()
+        self.assertEqual(stats.skipped_past, 0)
+        self.assertEqual(self._count("commands"), 1)
+
+    def test_past_reruns_can_be_enabled(self):
+        from dataclasses import replace
+
+        self.cfg = replace(self.cfg, core=replace(self.cfg.core, skip_past_reruns=False))
+        self.poller = CalendarPoller(self.conn, self.cal, self.cfg, SECRET, self.fsm, self.clock)
+        self.cal.add(make_event(start="2026-01-01T08:00:00Z", summary="past"))
+        self.poller.tick()
+        self.cal.add(make_event(start="2026-01-01T08:00:00Z", summary="past edited"))
+        stats = self.poller.tick()
+        self.assertEqual(stats.skipped_past, 0)
+        self.assertEqual(self._count("commands"), 2)
 
     def test_non_owner_is_rejected(self):
         self.cal.add(make_event(organizer="someone@else.com"))
@@ -117,6 +179,27 @@ class PollerTest(unittest.TestCase):
         row = self.conn.execute("SELECT due_at, not_before FROM tasks").fetchone()
         self.assertEqual(row["due_at"], "2026-01-01T08:00:00Z")
         self.assertEqual(len(self.fsm.claim_due(1)), 1)
+
+    def test_attachments_are_captured_into_the_task_intent(self):
+        event = make_event("evt_att")
+        event["attachments"] = [
+            {
+                "fileUrl": "https://drive.google.com/open?id=f1",
+                "title": "AgentSafety.md",
+                "mimeType": "text/markdown",
+                "fileId": "f1",
+            },
+            {"title": "no file id", "mimeType": "image/jpeg"},
+        ]
+        self.cal.add(event)
+        self.poller.tick()
+        self.scheduler.apply_commands()
+        row = self.conn.execute("SELECT intent_enc FROM tasks").fetchone()
+        intent = Vault(VAULT_KEY).open(row["intent_enc"])
+        self.assertEqual(
+            intent["attachments"],
+            [{"file_id": "f1", "title": "AgentSafety.md", "mime_type": "text/markdown"}],
+        )
 
     def test_rate_limited_tick_is_reported(self):
         self.cal.rate_limit_once = True

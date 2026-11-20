@@ -50,6 +50,21 @@ class FakePage:
     def wait_for(self, selector, timeout_ms):
         self.calls.append(("wait", selector))
 
+    def set_input_files(self, selector, paths):
+        self.calls.append(("files", selector, list(paths)))
+
+    def set_files_via_chooser(self, selectors, paths):
+        self.calls.append(("chooser", list(selectors), list(paths)))
+
+    def remove_elements(self, selector):
+        self.calls.append(("remove", selector))
+
+    def wait_hidden(self, selector, timeout_ms):
+        self.calls.append(("hidden", selector))
+
+    def press_key(self, key):
+        self.calls.append(("key", key))
+
     def screenshot(self):
         return b"PNG"
 
@@ -115,6 +130,43 @@ class DriverTest(unittest.TestCase):
         page = FakePage()
         self._session(page).click_selector("#go")
         self.assertEqual(page.calls[-2:], [("hover", "#go"), ("click", "#go")])
+
+    def test_upload_files_delegates_to_page(self):
+        page = FakePage()
+        self._session(page).upload_files("input[type=file]", ["/tmp/a.jpg"])
+        self.assertEqual(page.calls[-1], ("files", "input[type=file]", ["/tmp/a.jpg"]))
+
+    def test_chooser_upload_delegates_to_page(self):
+        page = FakePage()
+        self._session(page).upload_via_chooser(["#media", "#photo"], ["/tmp/a.jpg"])
+        self.assertEqual(page.calls[-1], ("chooser", ["#media", "#photo"], ["/tmp/a.jpg"]))
+
+    def test_type_paragraphs_separates_blocks_with_enter(self):
+        page = FakePage()
+        self._session(page).type_paragraphs("#body", "a\n\nb\n\nc")
+        self.assertEqual(
+            page.calls,
+            [("focus", "#body"), ("insert", 1), ("key", "Enter"), ("insert", 1), ("key", "Enter"), ("insert", 1)],
+        )
+
+    def test_paragraph_typing_guards_editor_auto_numbering(self):
+        page = FakePage()
+        self._session(page).type_paragraphs("#body", "1. one\n\n2. two")
+        self.assertIn("1.\u200b one", page.text)
+        self.assertIn("2.\u200b two", page.text)
+
+    def test_clear_editor_selects_all_and_deletes(self):
+        page = FakePage()
+        self._session(page).clear_editor("div.postArticle-content")
+        self.assertEqual(
+            page.calls[-3:],
+            [("click", "div.postArticle-content"), ("key", "ControlOrMeta+A"), ("key", "Backspace")],
+        )
+
+    def test_click_first_places_the_caret_before_typing(self):
+        page = FakePage()
+        self._session(page).type_into("div[contenteditable='true']", "x" * 300, click_first=True)
+        self.assertEqual(page.calls[-2:], [("click", "div[contenteditable='true']"), ("insert", 300)])
 
     def test_point_target_uses_dpr_and_scroll(self):
         page = FakePage()

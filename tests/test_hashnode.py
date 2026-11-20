@@ -1,8 +1,9 @@
+import json
 import unittest
 
 import httpx
 
-import agentcal.agents.hashnode as hn
+import agentcal.agents.outlets.hashnode as hn
 
 
 def client_for(handler):
@@ -11,7 +12,9 @@ def client_for(handler):
 
 class HashnodeTest(unittest.TestCase):
     def setUp(self):
-        self.agent = hn.HashnodeAgent({"hashnode_token": "tok", "publication_id": "pub1"})
+        self.outlet = hn.HashnodeOutlet(
+            "hashnode", {"hashnode_token": "tok", "publication_id": "pub1"}, {}
+        )
         self.task = {"title": "Title", "prompt": "body"}
 
     def _patch(self, handler):
@@ -20,15 +23,35 @@ class HashnodeTest(unittest.TestCase):
         self.addCleanup(setattr, hn, "_http_client", original)
 
     def test_missing_token_is_policy(self):
-        agent = hn.HashnodeAgent({})
-        agent.token = None
+        outlet = hn.HashnodeOutlet("hashnode", {"hashnode_token": "tok"}, {})
+        outlet.token = None
         with self.assertRaises(hn.AgentError) as ctx:
-            agent.steps(self.task)
+            outlet.steps(self.task)
         self.assertEqual(ctx.exception.error_class, "policy")
 
     def test_empty_text_is_policy(self):
-        with self.assertRaises(hn.AgentError):
-            self.agent.steps({"title": "T", "prompt": "  "})
+        with self.assertRaises(hn.AgentError) as ctx:
+            self.outlet.perform(
+                type("S", (), {"kind": "publish", "target": None})(),
+                {"task": self.task, "content": "  "},
+            )
+        self.assertEqual(ctx.exception.error_class, "policy")
+
+    def test_first_line_is_the_title_and_leaves_the_body(self):
+        seen = {}
+
+        def handler(request):
+            seen["body"] = request.content.decode()
+            return httpx.Response(
+                200, json={"data": {"publishPost": {"post": {"url": "https://x/p"}}}}
+            )
+
+        self._patch(handler)
+        step = type("S", (), {"kind": "publish", "target": None})()
+        self.outlet.perform(step, {"task": self.task, "content": "# Article Title\n\nBody text."})
+        variables = json.loads(seen["body"])["variables"]["input"]
+        self.assertEqual(variables["title"], "Article Title")
+        self.assertEqual(variables["contentMarkdown"], "Body text.")
 
     def test_publish_returns_url(self):
         def handler(request):
@@ -38,12 +61,15 @@ class HashnodeTest(unittest.TestCase):
             return httpx.Response(200, json={"data": {"me": {"publications": {"edges": []}}}})
 
         self._patch(handler)
-        steps = self.agent.steps(self.task)
-        self.agent.perform(steps[0], {"task": self.task})
-        self.assertEqual(self.agent.perform(steps[1], {"task": self.task}), "https://x.hashnode.dev/p")
+        steps = self.outlet.steps(self.task)
+        self.outlet.perform(steps[0], {"task": self.task, "content": "body"})
+        self.assertEqual(
+            self.outlet.perform(steps[1], {"task": self.task, "content": "body"}),
+            "https://x.hashnode.dev/p",
+        )
 
     def test_publication_is_discovered_when_not_configured(self):
-        agent = hn.HashnodeAgent({"hashnode_token": "tok"})
+        outlet = hn.HashnodeOutlet("hashnode", {"hashnode_token": "tok"}, {})
         seen = {}
 
         def handler(request):
@@ -53,29 +79,29 @@ class HashnodeTest(unittest.TestCase):
             return httpx.Response(200, json={"data": {"publishPost": {"post": {"url": "https://x/p"}}}})
 
         self._patch(handler)
-        agent.perform(type("S", (), {"kind": "publication", "target": None})(), {"task": self.task})
-        self.assertEqual(agent.publication_id, "pub9")
-        agent.perform(type("S", (), {"kind": "publish", "target": None})(), {"task": self.task})
+        outlet.perform(type("S", (), {"kind": "publication", "target": None})(), {"task": self.task})
+        self.assertEqual(outlet.publication_id, "pub9")
+        outlet.perform(type("S", (), {"kind": "publish", "target": None})(), {"task": self.task, "content": "body"})
         self.assertIn("pub9", seen["body"])
 
     def test_redirected_api_is_paid_only(self):
-        agent = hn.HashnodeAgent({"hashnode_token": "tok"})
+        outlet = hn.HashnodeOutlet("hashnode", {"hashnode_token": "tok"}, {})
         self._patch(lambda request: httpx.Response(301, headers={"Location": "https://hashnode.com/changelog"}))
         with self.assertRaises(hn.AgentError) as ctx:
-            agent.perform(type("S", (), {"kind": "publication", "target": None})(), {"task": self.task})
+            outlet.perform(type("S", (), {"kind": "publication", "target": None})(), {"task": self.task})
         self.assertEqual(ctx.exception.error_class, "policy")
         self.assertIn("paid_only", str(ctx.exception))
 
     def test_graphql_errors_are_policy(self):
-        agent = hn.HashnodeAgent({"hashnode_token": "tok"})
+        outlet = hn.HashnodeOutlet("hashnode", {"hashnode_token": "tok"}, {})
         self._patch(lambda request: httpx.Response(200, json={"errors": [{"message": "Unauthorized"}]}))
         with self.assertRaises(hn.AgentError) as ctx:
-            agent.perform(type("S", (), {"kind": "publication", "target": None})(), {"task": self.task})
+            outlet.perform(type("S", (), {"kind": "publication", "target": None})(), {"task": self.task})
         self.assertEqual(ctx.exception.error_class, "policy")
 
     def test_http_402_is_policy(self):
-        agent = hn.HashnodeAgent({"hashnode_token": "tok"})
+        outlet = hn.HashnodeOutlet("hashnode", {"hashnode_token": "tok"}, {})
         self._patch(lambda request: httpx.Response(402, json={}))
         with self.assertRaises(hn.AgentError) as ctx:
-            agent.perform(type("S", (), {"kind": "publication", "target": None})(), {"task": self.task})
+            outlet.perform(type("S", (), {"kind": "publication", "target": None})(), {"task": self.task})
         self.assertEqual(ctx.exception.error_class, "policy")

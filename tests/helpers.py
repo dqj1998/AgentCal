@@ -139,7 +139,7 @@ class FakeCalendar:
         event = self.events[event_id]
         if etag and etag != event["etag"]:
             raise PreconditionFailed("etag mismatch", 412)
-        event.update({k: v for k, v in body.items() if k in ("description", "colorId")})
+        event.update({k: v for k, v in body.items() if k in ("description", "colorId", "summary")})
         return dict(self._stamp(event))
 
 
@@ -154,6 +154,7 @@ def insert_task(
     due: str = "2026-01-01T08:00:00Z",
     not_before: str | None = None,
     agent: str = "noop",
+    outlet: str | None = None,
     calendar_id: str | None = None,
     intent: dict | None = None,
 ) -> str:
@@ -161,8 +162,9 @@ def insert_task(
     now_s = iso(datetime(2026, 1, 1, 9, 0, 0, tzinfo=UTC))
     conn.execute(
         """INSERT INTO tasks(id, idem_key, source, actor_id, title, intent_enc, agent, confidence,
-             state, attempt, not_before, due_at, policy_snap, calendar_id, event_id, created_at, updated_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             state, attempt, not_before, due_at, policy_snap, calendar_id, event_id, outlet,
+             created_at, updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             task_id,
             f"test:{task_id}",
@@ -179,6 +181,7 @@ def insert_task(
             json.dumps({"decision": "allow"}),
             calendar_id if calendar_id is not None else cfg.core.calendar_id,
             event_id,
+            outlet,
             now_s,
             now_s,
         ),
