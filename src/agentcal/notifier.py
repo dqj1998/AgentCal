@@ -99,6 +99,8 @@ class TelegramNotifier:
     def _render(self, task: sqlite3.Row, kind: str) -> tuple[str, dict | None]:
         icon = ICONS.get(kind, "•")
         lines = [f"{icon} {task['title'][:200]}", f"id: {task['id']}", f"state: {task['state']}"]
+        if task["outlet"] and kind in ("blocked", "failed"):
+            lines.append(f"outlet: {task['outlet']}")
         keyboard = None
         if kind == "blocked":
             approval = self.conn.execute(
@@ -106,35 +108,75 @@ class TelegramNotifier:
                 "ORDER BY requested_at DESC LIMIT 1",
                 (task["id"],),
             ).fetchone()
-            if approval:
-                lines.append(f"reason: {approval['reason']}")
-            sid = short_id(task["id"])
-            with tx(self.conn):
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO tg_callbacks(short_id, task_id, created_at) VALUES(?,?,?)",
-                    (sid, task["id"], iso(self.clock())),
-                )
+            run = self._latest_run(task["id"])
+            step = self._problem_step(run["id"] if run is not None else None)
+            if step is not None:
+                target = f" -> {step['target']}" if step["target"] else ""
+                lines.append(f"step: {step['kind']}{target}")
+            reason = approval["reason"] if approval is not None else ""
+            if reason:
+                lines.append(f"reason: {reason[:400]}")
+            self._register_callback(task["id"])
+            if reason.startswith("new_domain:"):
+                first = {"text": "批准", "callback_data": callback_data("q", task["id"], "a")}
+            else:
+                # Nothing can resume a dead worker, so offer the action that really works.
+                first = {"text": "重试", "callback_data": callback_data("q", task["id"], "r")}
             keyboard = {
                 "inline_keyboard": [
                     [
-                        {"text": "批准", "callback_data": callback_data("q", task["id"], "a")},
+                        first,
                         {"text": "拒绝", "callback_data": callback_data("q", task["id"], "d")},
                     ]
                 ]
             }
+        elif kind == "success":
+            step = self.conn.execute(
+                "SELECT s.output_ref FROM steps s JOIN runs r ON r.id=s.run_id "
+                "WHERE r.task_id=? AND s.kind='publish' AND s.state='done' AND s.output_ref IS NOT NULL "
+                "ORDER BY s.ended_at DESC LIMIT 1",
+                (task["id"],),
+            ).fetchone()
+            if step is not None and step["output_ref"]:
+                if task["outlet"]:
+                    lines.append(f"outlet: {task['outlet']}")
+                lines.append(str(step["output_ref"])[:300])
         elif kind == "failed":
-            sid = short_id(task["id"])
-            with tx(self.conn):
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO tg_callbacks(short_id, task_id, created_at) VALUES(?,?,?)",
-                    (sid, task["id"], iso(self.clock())),
-                )
+            run = self._latest_run(task["id"])
+            if run is not None and run["exit_reason"]:
+                lines.append(f"reason: {run['exit_reason'][:300]}")
+            self._register_callback(task["id"])
             keyboard = {
                 "inline_keyboard": [
                     [{"text": "重试", "callback_data": callback_data("q", task["id"], "r")}]
                 ]
             }
         return "\n".join(lines), keyboard
+
+    def _latest_run(self, task_id: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM runs WHERE task_id=? ORDER BY attempt_no DESC LIMIT 1", (task_id,)
+        ).fetchone()
+
+    def _problem_step(self, run_id: str | None) -> sqlite3.Row | None:
+        if not run_id:
+            return None
+        row = self.conn.execute(
+            "SELECT * FROM steps WHERE run_id=? AND state='failed' ORDER BY idx DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if row is not None:
+            return row
+        return self.conn.execute(
+            "SELECT * FROM steps WHERE run_id=? ORDER BY idx DESC LIMIT 1", (run_id,)
+        ).fetchone()
+
+    def _register_callback(self, task_id: str) -> None:
+        with tx(self.conn):
+            self.conn.execute(
+                "INSERT OR REPLACE INTO tg_callbacks(short_id, task_id, created_at) VALUES(?,?,?)",
+                (short_id(task_id), task_id, iso(self.clock())),
+            )
 
     def _defer(self, row: sqlite3.Row, reason: str) -> None:
         attempts = row["attempts"] + 1

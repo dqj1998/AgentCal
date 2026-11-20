@@ -7,6 +7,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import timedelta
 
+from .ac_prefix import strip_marker
 from .calendar_client import AuthExpired, CalendarError, CalendarTransport, RateLimited, SyncTokenInvalid
 from .clock import iso, parse_iso
 from .config import AppConfig
@@ -23,6 +24,7 @@ log = logging.getLogger(__name__)
 class PollStats:
     created: int = 0
     skipped_self: int = 0
+    skipped_past: int = 0
     cancelled: int = 0
     rejected: int = 0
     resynced: bool = False
@@ -107,6 +109,9 @@ class CalendarPoller:
         if self._is_self_write(event):
             stats.skipped_self += 1
             return
+        if self._is_past_rerun(event):
+            stats.skipped_past += 1
+            return
 
         prompt, _log, params_b64 = parse_description(event.get("description", ""))
         signature_ok, reason = False, "no_params"
@@ -127,15 +132,20 @@ class CalendarPoller:
         )
         agent = envelope.get("agent")
         confidence = envelope.get("confidence")
+        outlets = envelope.get("outlets")
+        outlets = [str(o) for o in outlets if isinstance(o, str)][:8] if isinstance(outlets, list) else None
         if verdict.allowed and not agent:
             agent, confidence = self._route(prompt)
         if verdict.allowed and not agent:
             verdict = Verdict("reject", "no_agent")
         idem = f"cal:{event_id}:{event.get('updated', 'none')}"
+        language = envelope.get("language")
         parsed = {
-            "title": (event.get("summary") or "")[:1024],
+            "title": strip_marker(event.get("summary") or "")[:1024],
             "agent": agent,
+            "outlets": outlets,
             "payload_ref": envelope.get("payload_ref"),
+            "attachments": self._attachments(event),
             "confidence": confidence,
             "prompt": prompt,
             "due_at": self._due_at(event),
@@ -143,6 +153,8 @@ class CalendarPoller:
             "event_id": event_id,
             "signature_reason": reason,
         }
+        if isinstance(language, str) and language.strip():
+            parsed["language"] = language.strip()
         with tx(self.conn):
             cur = self.conn.execute(
                 """INSERT OR IGNORE INTO commands(
@@ -166,6 +178,21 @@ class CalendarPoller:
                 stats.created += 1
             else:
                 stats.rejected += 1
+
+    @staticmethod
+    def _attachments(event: dict) -> list[dict]:
+        out: list[dict] = []
+        for item in (event.get("attachments") or [])[:8]:
+            if not isinstance(item, dict) or not item.get("fileId"):
+                continue
+            out.append(
+                {
+                    "file_id": item["fileId"],
+                    "title": item.get("title") or "",
+                    "mime_type": item.get("mimeType") or "",
+                }
+            )
+        return out
 
     def _route(self, prompt: str) -> tuple[str | None, float | None]:
         if self.router is not None:
@@ -194,6 +221,23 @@ class CalendarPoller:
             "SELECT updated FROM projected_events WHERE event_id=?", (event.get("id", ""),)
         ).fetchone()
         return row is not None and row["updated"] == event.get("updated")
+
+    def _is_past_rerun(self, event: dict) -> bool:
+        if not self.cfg.core.skip_past_reruns:
+            return False
+        event_id = event.get("id") or ""
+        if not event_id:
+            return False
+        try:
+            start = parse_iso(self._due_at(event))
+        except ValueError:
+            return False
+        if start >= self.clock():
+            return False
+        prior = self.conn.execute(
+            "SELECT 1 FROM commands WHERE source='calendar' AND raw_ref=? LIMIT 1", (event_id,)
+        ).fetchone()
+        return prior is not None
 
     def _cursor(self) -> str | None:
         row = self.conn.execute("SELECT cursor FROM projector_state WHERE kind='calendar'").fetchone()

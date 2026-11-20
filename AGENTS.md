@@ -16,7 +16,7 @@ AgentCal/
 │   ├── poller.py       # calendar sync -> commands
 │   ├── projector.py    # state -> calendar colorId/description
 │   ├── runner/         # subprocess JSON-lines runner + agent Protocol
-│   ├── agents/         # code registry + declarative site flows
+│   ├── agents/         # role registry + outlet adapters (outlets/)
 │   ├── browser/        # CDP attach, profile lock, humanizer, grounding
 │   └── migrations/     # numbered append-only SQL
 ├── tests/              # stdlib unittest, fully offline
@@ -33,10 +33,12 @@ AgentCal/
 | Calendar intake (sync -> commands) | src/agentcal/poller.py, src/agentcal/calendar_client.py | syncToken/410, 429, self-write filter |
 | Calendar projection (colorId + log) | src/agentcal/projector.py, src/agentcal/envelope.py | 3-region description, If-Match/412 retry |
 | Auth and policy gates | src/agentcal/policy.py, src/agentcal/auth.py | fail closed; per-agent domains; OAuth PKCE |
-| Add an agent | src/agentcal/agents/ | `REGISTRY` + `NEEDS_PROFILE`; one module per agent |
+| Add a role agent | src/agentcal/agents/ | add to `REGISTRY`; one module per business role |
+| Add a publishing target | src/agentcal/agents/outlets/ | add to `BUILTIN_SITES` or `CODE_OUTLETS`; never register it as an agent |
 | Telegram commands/callbacks | src/agentcal/telegram.py | allowlist checked before every command |
 | Notification outbox | src/agentcal/notifier.py | per-chat rate limit and backoff |
 | Execute work in a subprocess | src/agentcal/executor.py, src/agentcal/runner/rpc.py | Step/AgentError contract |
+| Calendar attachments | src/agentcal/attachments.py | Drive file ids -> run artifacts (source text + images) |
 | Browser automation | src/agentcal/browser/ | CDP attach, profile lock, humanizer, grounding |
 | Schema | src/agentcal/migrations/, src/agentcal/db.py | append-only numbered files |
 | Test fakes and fixtures | tests/helpers.py | FakeClock, FakeCalendar, FakeAPI |
@@ -52,7 +54,8 @@ AST-derived symbol index; Refs = lexical occurrences across src + tests, not LSP
 | TokenSet | dataclass | src/agentcal/auth.py | 19 | OAuth token record |
 | Vault | class | src/agentcal/vault.py | 16 | AES-GCM intent sealing |
 | LocalRunner | class | src/agentcal/runner/rpc.py | 15 | in-process runner for tests |
-| XPublisherAgent | class | src/agentcal/agents/x_publisher.py | 15 | declarative site-flow agent |
+| MarketingAgent | class | src/agentcal/agents/marketing.py | - | generate once, publish through one outlet |
+| Outlet | class | src/agentcal/agents/outlets/base.py | - | publishing-target contract |
 | Target | dataclass | src/agentcal/browser/grounding.py | 14 | a11y / selector / point |
 | migrate | function | src/agentcal/db.py | 13 | apply numbered SQL once |
 
@@ -61,8 +64,9 @@ AST-derived symbol index; Refs = lexical occurrences across src + tests, not LSP
 - DB: `sqlite3` with `isolation_level=None`, WAL, busy_timeout 5s. Multi-statement writes go through `db.tx` (`BEGIN IMMEDIATE` + rollback).
 - Task state changes only through `Fsm`. Task creation goes commands -> `Scheduler.apply_commands`, unique on `idem_key`.
 - Every external side effect is preceded by a claim and a hashed `publish_intent` artifact. Projections are outbox-driven and never block or roll back task progress.
+- Attachments are Drive file ids captured from the event, downloaded under `artifacts/<run_id>/attachments`, and handed to the worker as `source_text` plus `images`/`media` paths (images and videos); a scope failure blocks the task instead of publishing without the material.
 - Migrations are append-only numbered files; `schema_migrations.version` marks applied ones.
-- Agents are a code registry (`REGISTRY`, `NEEDS_PROFILE`) plus `[agents.<name>]` config; no runtime file drops.
+- Agents are a code registry (`REGISTRY`) of business roles plus `[agents.<name>]` config; outlets are tools under `agents/outlets/` with `[outlets.<name>]` config; no runtime file drops.
 - Secrets come from `secrets.get_hex/get_text`: env `AGENTCAL_*` first, macOS Keychain (service `agentcal`) second.
 - Tests: stdlib `unittest`, offline, shared fakes in `tests/helpers.py`. No pytest, no conftest, no new test deps.
 - Dependency direction: intake (poller/telegram) -> commands -> scheduler -> fsm -> executor -> runner/agents; browser sits below agents only.
@@ -83,7 +87,7 @@ AST-derived symbol index; Refs = lexical occurrences across src + tests, not LSP
 
 ## COMMANDS
 ```bash
-PYTHONPATH=src:. python3 -m unittest discover -s tests -t .   # 154 tests, offline
+PYTHONPATH=src:. python3 -m unittest discover -s tests -t .   # 271 tests, offline
 python3 -m agentcal --config config/agentcal.toml init-db
 python3 -m agentcal --config config/agentcal.toml tick --once --offline
 python3 -m agentcal --config config/agentcal.toml serve --poll-timeout 20
@@ -92,7 +96,8 @@ Offline quickstart also needs `AGENTCAL_VAULT_HEX` and `AGENTCAL_HMAC_HEX` (32-b
 
 ## NOTES
 - Python >= 3.12 is required (`tomllib`).
-- README still claims "91 tests"; the suite currently runs 154 (2026-11-19).
+- The suite currently runs 271 tests (2026-11-19); keep the README count in sync when adding tests.
+- Calendar titles carry the `ac` marker: `ac_prefix.strip_marker` on intake, `canonical_title` on projection.
 - `config/agentcal.toml` is gitignored and contains a live OAuth client secret and calendar id; treat it as a secret, never echo or commit it.
 - `docs/architecture-v4.md` is the decision-complete baseline (Chinese); ADRs 0001-0003 win where they disagree.
 - Browser agents expect Chrome debug on `127.0.0.1:9222`; `playwright install chromium` is only needed for `mode = "persistent"`.

@@ -41,6 +41,14 @@ class ProjectionTest(unittest.TestCase):
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM projection_outbox").fetchone()[0], 0
         )
+        self.assertEqual(event["summary"], "ac: weekly note")
+
+    def test_existing_marker_variant_is_normalised(self):
+        self.cal.add(make_event(event_id="evt2", summary="(ac) human title", desc=description()))
+        insert_task(self.conn, self.cfg, task_id="tsk_ac", event_id="evt2")
+        enqueue_projection(self.conn, "tsk_ac")
+        self.assertEqual(self.projector.flush(), 1)
+        self.assertEqual(self.cal.events["evt2"]["summary"], "ac: human title")
 
     def test_412_is_retried_and_succeeds(self):
         self._prepared_task()

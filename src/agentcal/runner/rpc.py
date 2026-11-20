@@ -85,13 +85,16 @@ class WorkerRunner:
 class LocalRunner:
     """Same protocol, in-process. Used by unit tests and offline diagnostics."""
 
-    def __init__(self, agents: dict):
-        self.agents = agents
+    def __init__(self, agents: dict | None = None):
+        self.agents = agents or {}
 
     def run(self, request: dict) -> Iterator[dict]:
+        from ..agents import build_agent
         from .protocol import AgentError
 
-        agent = self.agents[request["agent"]]
+        agent = self.agents.get(request["agent"]) or build_agent(
+            request["agent"], request.get("settings", {})
+        )
         task = request.get("task", {})
         try:
             steps = agent.steps(task)

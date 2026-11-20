@@ -85,6 +85,22 @@ class FsmTest(unittest.TestCase):
         self.fsm.reconcile()
         self.assertEqual(self.fsm.task(task_id)["state"], "failed")
 
+    def test_retry_after_block_releases_the_active_run(self):
+        task_id = insert_task(self.conn, self.cfg)
+        run = self.fsm.claim(task_id)
+        self.fsm.start(run["id"])
+        self.fsm.block(run["id"], "content_mismatch")
+        self.assertTrue(self.fsm.retry(task_id))
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT 1 FROM runs WHERE task_id=? AND state IN ('leased','running','blocked')",
+                (task_id,),
+            ).fetchone()
+        )
+        retried = self.fsm.claim(task_id)
+        self.assertIsNotNone(retried)
+        self.assertEqual(self.fsm.task(task_id)["state"], "claimed")
+
     def test_cancel_kills_active_run(self):
         task_id = insert_task(self.conn, self.cfg)
         run = self.fsm.claim(task_id)

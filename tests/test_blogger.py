@@ -1,6 +1,6 @@
 import unittest
 
-from agentcal.agents.blogger import TITLE, BloggerAgent, as_html
+from agentcal.agents.outlets.blogger import TITLE, BloggerOutlet, as_html
 from agentcal.browser.driver import BrowserSession
 from agentcal.runner.protocol import AgentError
 
@@ -51,6 +51,7 @@ class FakePage:
         pass
 
     def evaluate(self, script):
+        self.calls.append(("eval", script))
         if "g_editable" in script:
             return self.evaluate_map.get("body", "ok")
         if "pointerdown" in script:
@@ -71,8 +72,9 @@ class HtmlTest(unittest.TestCase):
 
 class BloggerTest(unittest.TestCase):
     def _agent(self, **settings):
-        agent = BloggerAgent(settings)
-        agent._session = BrowserSession(FakePage(settings.pop("evaluate_map", None)))
+        page = FakePage(settings.pop("evaluate_map", None))
+        agent = BloggerOutlet("blogger", {}, settings)
+        agent._session = BrowserSession(page)
         return agent
 
     def test_steps_cover_editor_and_publish(self):
@@ -84,7 +86,7 @@ class BloggerTest(unittest.TestCase):
         self.assertIn("confirm", kinds)
 
     def test_foreign_domain_asks_for_approval(self):
-        agent = BloggerAgent({"allowed_domains": ["example.com"]})
+        agent = BloggerOutlet("blogger", {}, {"allowed_domains": ["example.com"]})
         with self.assertRaises(AgentError) as ctx:
             agent.steps({"title": "T", "prompt": "body"})
         self.assertEqual(ctx.exception.error_class, "human_required")
@@ -94,21 +96,42 @@ class BloggerTest(unittest.TestCase):
         agent = self._agent()
         agent._session.page.evaluate_map = {"body": "no-frame"}
         with self.assertRaises(AgentError) as ctx:
-            agent.perform(type("S", (), {"kind": "body", "target": "iframe"})(), {"task": {"prompt": "x"}})
+            agent.perform(
+                type("S", (), {"kind": "body", "target": "iframe"})(),
+                {"task": {"prompt": "x"}, "content": "x"},
+            )
         self.assertEqual(ctx.exception.error_class, "human_required")
 
     def test_missing_publish_button_blocks_for_human(self):
         agent = self._agent()
         agent._session.page.evaluate_map = {"publish": "notfound"}
         with self.assertRaises(AgentError) as ctx:
-            agent.perform(type("S", (), {"kind": "publish", "target": "1"})(), {"task": {"prompt": "x"}})
+            agent.perform(
+                type("S", (), {"kind": "publish", "target": "1"})(),
+                {"task": {"prompt": "x"}, "content": "x"},
+            )
         self.assertEqual(ctx.exception.error_class, "human_required")
+
+    def test_first_line_becomes_the_post_title_and_leaves_the_body(self):
+        agent = self._agent()
+        task = {"title": "Event title", "prompt": "x"}
+        ctx = {"task": task, "content": "Article Title\n\nBody line."}
+        for step in agent.steps(task):
+            agent.perform(step, ctx)
+        page = agent._session.page
+        self.assertEqual(page.text, "Article Title")
+        body_scripts = [
+            call[1] for call in page.calls if call[0] == "eval" and "insertHTML" in call[1]
+        ]
+        self.assertTrue(body_scripts)
+        self.assertIn("Body line.", body_scripts[0])
+        self.assertNotIn("Article Title", body_scripts[0])
 
     def test_happy_path_types_title_and_body(self):
         agent = self._agent()
         task = {"title": "Hello", "prompt": "line one\nline two"}
         for step in agent.steps(task):
-            agent.perform(step, {"task": task})
+            agent.perform(step, {"task": task, "content": task["prompt"], "title": task["title"]})
         page = agent._session.page
         self.assertEqual(page.text, "Hello")
         self.assertTrue(any(call[0] == "goto" and "1526695234663545459" in call[1] for call in page.calls))

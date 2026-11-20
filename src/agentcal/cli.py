@@ -14,6 +14,7 @@ import httpx
 
 from . import secrets
 from .agents import REGISTRY
+from .attachments import AttachmentFetcher
 from .auth import KeychainTokenStore, OAuthClient, OAuthConfig, TokenProvider, login
 from .calendar_client import HttpCalendarTransport
 from .clock import iso, utcnow
@@ -39,7 +40,7 @@ def _build_router(args, cfg, conn, clock):
     base = os.environ.get("AGENTCAL_LLM_BASE") or (cfg.llm.proxy if getattr(args, "llm", False) else None)
     if not base:
         return None
-    return LlmRouter(make_client(), cfg, conn, clock, base_url=base)
+    return LlmRouter(make_client(), cfg, conn, clock, base_url=base, agents=sorted(REGISTRY))
 
 
 def _runtime(args, *, offline: bool = False, local: bool = False):
@@ -53,20 +54,25 @@ def _runtime(args, *, offline: bool = False, local: bool = False):
 
     transport = None
     poller = None
+    attachment_fetcher = None
     if not offline:
-        transport = HttpCalendarTransport(make_client(), _token_provider(cfg, clock))
+        token_provider = _token_provider(cfg, clock)
+        transport = HttpCalendarTransport(make_client(), token_provider)
+        attachment_fetcher = AttachmentFetcher(token_provider, make_client(), cfg.core.artifacts_dir)
         if cfg.core.calendar_enabled:
             poller = CalendarPoller(
                 conn, transport, cfg, secrets.get_hex("hmac"), fsm, clock, router=router
             )
 
     if local:
-        runner = LocalRunner({name: cls({}) for name, cls in REGISTRY.items()})
+        runner = LocalRunner()
     else:
         runner = WorkerRunner()
 
     scheduler = Scheduler(conn, cfg, fsm, clock, vault)
-    executor = Executor(conn, cfg, fsm, clock, runner=runner, vault=vault)
+    executor = Executor(
+        conn, cfg, fsm, clock, runner=runner, vault=vault, attachment_fetcher=attachment_fetcher
+    )
     projector = CalendarProjector(conn, transport, cfg, clock)
 
     token = secrets.get_text("telegram_token")
@@ -158,28 +164,47 @@ def cmd_add_task(args) -> int:
     now_s = iso(utcnow())
     due = args.due or now_s
     vault = Vault(secrets.get_hex("vault"))
-    task_id = new_id("tsk")
-    conn.execute(
-        """INSERT INTO tasks(id, idem_key, source, actor_id, title, intent_enc, agent, confidence,
-             state, attempt, not_before, due_at, policy_snap, created_at, updated_at)
-           VALUES(?,?,?,?,?,?,?,?,'pending',0,?,?,?,?,?)""",
-        (
-            task_id,
-            f"cli:{task_id}",
-            "cli",
-            args.actor,
-            args.text[:1024],
-            vault.seal({"prompt": args.text, "agent": args.agent, "targets": args.target or []}),
-            args.agent,
-            None,
-            due,
-            due,
-            json.dumps({"decision": "allow", "source": "cli"}),
-            now_s,
-            now_s,
-        ),
-    )
-    print(task_id)
+    agent = args.agent
+    outlets = list(args.outlet or [])
+    if agent == "marketing" and not outlets:
+        spec = cfg.agents.get("marketing")
+        outlets = list(spec.outlets) if spec else []
+    if agent != "marketing" or not outlets:
+        outlets = [None]
+    ids = []
+    for outlet in outlets:
+        task_id = new_id("tsk")
+        conn.execute(
+            """INSERT INTO tasks(id, idem_key, source, actor_id, title, intent_enc, agent, confidence,
+                 state, attempt, not_before, due_at, policy_snap, outlet, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,'pending',0,?,?,?,?,?,?)""",
+            (
+                task_id,
+                f"cli:{task_id}",
+                "cli",
+                args.actor,
+                args.text[:1024],
+                vault.seal(
+                    {
+                        "prompt": args.text,
+                        "agent": agent,
+                        "targets": args.target or [],
+                        "outlet": outlet,
+                        "language": args.language,
+                    }
+                ),
+                agent,
+                None,
+                due,
+                due,
+                json.dumps({"decision": "allow", "source": "cli"}),
+                outlet,
+                now_s,
+                now_s,
+            ),
+        )
+        ids.append(task_id)
+    print("\n".join(ids))
     return 0
 
 
@@ -298,11 +323,16 @@ def cmd_domains(args) -> int:
     migrate(conn)
     from .policy import trusted_domains
 
+    from .agents.outlets import outlet_domains
+
     print(
         json.dumps(
             {
                 "trusted": trusted_domains(conn),
                 "agents": {name: list(spec.domains) for name, spec in cfg.agents.items()},
+                "outlets": {
+                    name: list(outlet_domains(name, spec)) for name, spec in cfg.outlets.items()
+                },
                 "global": list(cfg.policy.allowed_domains),
             },
             ensure_ascii=False,
@@ -333,10 +363,11 @@ def cmd_status(args) -> int:
     }
     print("states:", json.dumps(counts, ensure_ascii=False))
     for row in conn.execute(
-        "SELECT id, state, attempt, agent, title FROM tasks ORDER BY created_at DESC LIMIT ?",
+        "SELECT id, state, attempt, agent, outlet, title FROM tasks ORDER BY created_at DESC LIMIT ?",
         (args.limit,),
     ):
-        print(f"{row['id']}  {row['state']:<14} try={row['attempt']}  {row['agent'] or '-'}  {row['title'][:60]}")
+        label = (row["agent"] or "-") + (f"/{row['outlet']}" if row["outlet"] else "")
+        print(f"{row['id']}  {row['state']:<14} try={row['attempt']}  {label}  {row['title'][:60]}")
     for row in conn.execute("SELECT task_id, reason FROM approvals WHERE decision IS NULL"):
         print(f"approval pending: {row['task_id']}  {row['reason']}")
     outbox = conn.execute("SELECT COUNT(*) AS n FROM projection_outbox").fetchone()["n"]
@@ -380,9 +411,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("add-task", help="insert a task manually")
     p.add_argument("text")
     p.add_argument("--agent", default="noop")
+    p.add_argument("--outlet", action="append", default=None)
     p.add_argument("--target", action="append", default=None)
     p.add_argument("--due", default=None)
     p.add_argument("--actor", default="cli")
+    p.add_argument("--language", default=None, help="override the outlet's default copy language")
     p.set_defaults(func=cmd_add_task)
 
     p = sub.add_parser("tick", help="run one tick")
@@ -451,6 +484,9 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    # httpx logs full request URLs at INFO, which exposes bot tokens in plain text.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     try:
         return args.func(args)
     except secrets.SecretMissing as exc:

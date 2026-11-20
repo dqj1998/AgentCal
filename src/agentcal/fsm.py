@@ -93,13 +93,13 @@ class Fsm:
             )
             if cur.rowcount != 1:
                 return None
-            attempt = self.conn.execute(
-                "SELECT attempt FROM tasks WHERE id=?", (task_id,)
-            ).fetchone()["attempt"]
+            # attempt_no is the run's audit number and must stay unique; a human retry
+            # resets tasks.attempt, so derive it from the existing runs instead.
             self.conn.execute(
                 "INSERT INTO runs(id, task_id, attempt_no, state, lease_owner, lease_expires_at) "
-                "VALUES(?,?,?,'leased',?,?)",
-                (run_id, task_id, attempt, lease_owner, self._lease(now)),
+                "VALUES(?,?,(SELECT COALESCE(MAX(attempt_no),0)+1 FROM runs WHERE task_id=?),"
+                "'leased',?,?)",
+                (run_id, task_id, task_id, lease_owner, self._lease(now)),
             )
         return self.conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
 
@@ -292,6 +292,12 @@ class Fsm:
                 "UPDATE approvals SET decision='canceled', decided_by=?, decided_at=? "
                 "WHERE task_id=? AND decision IS NULL",
                 (actor, now_s, task_id),
+            )
+            # A blocked run still owns the one-active-run slot; release it before requeueing.
+            self.conn.execute(
+                "UPDATE runs SET state='failed', ended_at=?, exit_reason='retry_requested' "
+                "WHERE task_id=? AND state IN ('blocked','running','leased')",
+                (now_s, task_id),
             )
             self.conn.execute(
                 "UPDATE tasks SET state='pending', attempt=0, not_before=?, updated_at=? WHERE id=?",

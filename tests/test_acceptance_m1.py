@@ -90,8 +90,8 @@ class AcceptanceM1(unittest.TestCase):
         cfg = replace(cfg, core=replace(cfg.core, profile_wait_s=0.2))
         clock = FakeClock()
         fsm = Fsm(conn, cfg, clock)
-        insert_task(conn, cfg, task_id="tsk_p", event_id=None, agent="x-publisher")
-        runner = LocalRunner({"x-publisher": NullAgent({})})
+        insert_task(conn, cfg, task_id="tsk_p", event_id=None, agent="marketing", outlet="x")
+        runner = LocalRunner({"marketing": NullAgent({})})
         executor = Executor(conn, cfg, fsm, clock, runner=runner, vault=Vault(VAULT_KEY))
         with ProfileLease(cfg.browser.profile_dir, wait_s=1):
             executor.run_due(1)

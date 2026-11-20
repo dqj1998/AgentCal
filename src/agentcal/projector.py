@@ -7,6 +7,7 @@ import sqlite3
 import uuid
 from datetime import timedelta
 
+from .ac_prefix import canonical_title
 from .calendar_client import CalendarError, CalendarTransport, PreconditionFailed
 from .clock import iso
 from .config import AppConfig
@@ -74,11 +75,12 @@ class CalendarProjector:
                 self._remember_error(task_id, str(exc))
                 return False
             merged = merge_description(event.get("description") or "", log=log_text)
+            summary = canonical_title(event.get("summary") or task["title"] or "")
             try:
                 result = self.transport.patch_event(
                     task["calendar_id"],
                     task["event_id"],
-                    {"description": merged, "colorId": color},
+                    {"description": merged, "colorId": color, "summary": summary},
                     etag=event.get("etag") or "",
                 )
             except PreconditionFailed as exc:

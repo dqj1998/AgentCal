@@ -1,7 +1,7 @@
 # tests
 
 ## OVERVIEW
-Offline stdlib-unittest suite (score 15, no conftest, no pytest): 154 tests drive the real FSM, scheduler, executor, and projector against fake transports and a fake clock.
+Offline stdlib-unittest suite (score 15, no conftest, no pytest): 271 tests drive the real FSM, scheduler, executor, and projector against fake transports and a fake clock.
 
 ## WHERE TO LOOK
 | Need | File |
@@ -12,8 +12,12 @@ Offline stdlib-unittest suite (score 15, no conftest, no pytest): 154 tests driv
 | Calendar edge cases (410 resync, 429, 412 retry, self-write filter) | test_poller.py |
 | State machine, leases, approvals, reconcile | test_fsm.py |
 | Telegram commands, callbacks, rate limiting | test_telegram.py (`FakeAPI` + `httpx.MockTransport`) |
+| Drive attachments and scope failures | test_attachments.py (`httpx.MockTransport`) |
 | Browser driver math with a fake page | test_driver.py, test_browser_math.py |
-| Agent flows through `LocalRunner` | test_agents.py, test_publisher.py, test_blogger.py, test_telegraph.py, test_hashnode.py |
+| Agent flows through `LocalRunner` | test_agents.py, test_marketing.py, test_copywrite.py |
+| Outlet adapters (browser fakes, mock HTTP) | test_publisher.py, test_blogger.py, test_telegraph.py, test_hashnode.py |
+| Outlet fan-out and per-outlet executor settings | test_scheduler.py, test_executor_outlets.py |
+| Calendar title prefix (`[ac]`, `ac:`, ...) | test_ac_prefix.py |
 
 ## CONVENTIONS
 - Run with `PYTHONPATH=src:. python3 -m unittest discover -s tests -t .`; no network, no Google or Telegram credentials.

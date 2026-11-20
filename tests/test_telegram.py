@@ -133,6 +133,81 @@ class TelegramTest(unittest.TestCase):
             self.conn.execute("SELECT COUNT(*) FROM tg_callbacks").fetchone()[0], 1
         )
 
+    def test_success_card_carries_published_url(self):
+        task_id = insert_task(self.conn, self.cfg, agent="marketing", outlet="telegraph")
+        run = self.fsm.claim(task_id)
+        self.fsm.start(run["id"])
+        self.conn.execute(
+            "INSERT INTO steps(id, run_id, idx, kind, target, state, started_at, ended_at, output_ref) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                "stp_test_publish",
+                run["id"],
+                1,
+                "publish",
+                None,
+                "done",
+                "2026-01-01T09:00:00Z",
+                "2026-01-01T09:00:01Z",
+                "https://telegra.ph/example-11-19",
+            ),
+        )
+        self.fsm.succeed(run["id"])
+        notifier = TelegramNotifier(self.conn, self.client, self.cfg, self.clock)
+        self.assertEqual(notifier.flush(), 1)
+        sent = [payload for name, payload in self.api.calls if name == "sendMessage"][-1]
+        self.assertIn("outlet: telegraph", sent["text"])
+        self.assertIn("https://telegra.ph/example-11-19", sent["text"])
+
+    def _block_with_step(self, reason: str, *, outlet: str = "medium", step_kind: str = "verify_text"):
+        task_id = insert_task(self.conn, self.cfg, agent="marketing", outlet=outlet)
+        run = self.fsm.claim(task_id)
+        self.fsm.start(run["id"])
+        self.conn.execute(
+            "INSERT INTO steps(id, run_id, idx, kind, target, state, started_at, ended_at, error_class) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                "stp_problem",
+                run["id"],
+                9,
+                step_kind,
+                "div.postArticle-content",
+                "failed",
+                "2026-01-01T09:00:00Z",
+                "2026-01-01T09:00:01Z",
+                "human_required",
+            ),
+        )
+        self.fsm.block(run["id"], reason)
+        notifier = TelegramNotifier(self.conn, self.client, self.cfg, self.clock)
+        self.assertEqual(notifier.flush(), 1)
+        return [payload for name, payload in self.api.calls if name == "sendMessage"][-1]
+
+    def test_blocked_card_shows_outlet_step_and_detail(self):
+        detail = "content_mismatch@https://medium.com/p/abc/edit exp[one] got[two]"
+        sent = self._block_with_step(detail)
+        self.assertIn("outlet: medium", sent["text"])
+        self.assertIn("step: verify_text -> div.postArticle-content", sent["text"])
+        self.assertIn(detail, sent["text"])
+        first = sent["reply_markup"]["inline_keyboard"][0][0]
+        self.assertTrue(first["callback_data"].endswith(":r"))
+
+    def test_new_domain_block_keeps_approve_button(self):
+        sent = self._block_with_step("new_domain:example.com", outlet="telegraph", step_kind="goto")
+        first = sent["reply_markup"]["inline_keyboard"][0][0]
+        self.assertTrue(first["callback_data"].endswith(":a"))
+
+    def test_failed_card_shows_exit_reason(self):
+        task_id = insert_task(self.conn, self.cfg, agent="marketing", outlet="telegraph")
+        run = self.fsm.claim(task_id)
+        self.fsm.start(run["id"])
+        self.fsm.fail(run["id"], "policy", 'telegraph_http_400: "Unknown error"')
+        notifier = TelegramNotifier(self.conn, self.client, self.cfg, self.clock)
+        self.assertEqual(notifier.flush(), 1)
+        sent = [payload for name, payload in self.api.calls if name == "sendMessage"][-1]
+        self.assertIn("outlet: telegraph", sent["text"])
+        self.assertIn('reason: policy:telegraph_http_400: "Unknown error"', sent["text"])
+
     def test_domains_command_lists_and_revoke_removes(self):
         from agentcal.policy import trust_domain
 

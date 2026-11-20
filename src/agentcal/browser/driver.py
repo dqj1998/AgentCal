@@ -1,6 +1,8 @@
 """Playwright adapter and humanized session. Page protocol is fake-able for tests."""
 from __future__ import annotations
 
+import json
+import re
 import time
 from typing import Callable, Protocol
 from urllib.parse import urlparse
@@ -28,8 +30,26 @@ class Page(Protocol):
     def hover(self, selector: str) -> None: ...
     def inner_text(self, selector: str) -> str: ...
     def wait_for(self, selector: str, timeout_ms: int) -> None: ...
+    def set_input_files(self, selector: str, paths: list[str]) -> None: ...
+    def set_files_via_chooser(self, selectors: list[str], paths: list[str]) -> None: ...
+    def remove_elements(self, selector: str) -> None: ...
+    def wait_hidden(self, selector: str, timeout_ms: int) -> None: ...
+    def press_key(self, key: str) -> None: ...
     def screenshot(self) -> bytes: ...
     def evaluate(self, script: str): ...
+
+
+_AUTO_NUMBERING = re.compile(r"^(\d+[.)])(\s+)")
+_ZWSP = "\u200b"
+
+
+def split_paragraphs(text: str) -> list[str]:
+    return [part.strip() for part in re.split(r"\n\s*\n", text or "") if part.strip()]
+
+
+def soften_numbering(paragraph: str) -> str:
+    """Keep "1. " as text: Medium autoformats it into an <ol> and swallows the body."""
+    return _AUTO_NUMBERING.sub(lambda match: match.group(1) + _ZWSP + match.group(2), paragraph)
 
 
 class BrowserSession:
@@ -53,8 +73,29 @@ class BrowserSession:
     def goto(self, url: str) -> None:
         self.page.goto(url)
 
-    def type_into(self, selector: str, text: str) -> None:
-        self.page.focus(selector)
+    def type_paragraphs(self, selector: str, text: str, *, click_first: bool = False) -> None:
+        if click_first:
+            self.page.click(selector)
+        else:
+            self.page.focus(selector)
+        for index, paragraph in enumerate(split_paragraphs(text)):
+            if index:
+                self.page.press_key("Enter")
+            self.page.insert_text(soften_numbering(paragraph))
+
+    def fill(self, selector: str, text: str, *, click_first: bool = True) -> None:
+        """Insert the whole text at once (textareas and long markdown bodies)."""
+        if click_first:
+            self.page.click(selector)
+        else:
+            self.page.focus(selector)
+        self.page.insert_text(text)
+
+    def type_into(self, selector: str, text: str, *, click_first: bool = False) -> None:
+        if click_first:
+            self.page.click(selector)
+        else:
+            self.page.focus(selector)
         for action in typing_plan(text, self.rng, self.profile):
             if action.kind == "press":
                 self.page.type_char(str(action.value))
@@ -104,6 +145,26 @@ class BrowserSession:
 
     def wait_for(self, selector: str, timeout_ms: int = 20000) -> None:
         self.page.wait_for(selector, timeout_ms)
+
+    def upload_files(self, selector: str, paths: list[str]) -> None:
+        self.page.set_input_files(selector, list(paths))
+
+    def upload_via_chooser(self, selectors: list[str], paths: list[str]) -> None:
+        self.page.set_files_via_chooser(list(selectors), list(paths))
+
+    def remove_elements(self, selector: str) -> None:
+        self.page.remove_elements(selector)
+
+    def wait_hidden(self, selector: str, timeout_ms: int = 30000) -> None:
+        self.page.wait_hidden(selector, timeout_ms)
+
+    def clear_editor(self, selector: str) -> None:
+        self.page.click(selector)
+        self.page.press_key("ControlOrMeta+A")
+        self.page.press_key("Backspace")
+
+    def press_key(self, key: str) -> None:
+        self.page.press_key(key)
 
     def screenshot(self) -> bytes:
         return self.page.screenshot()
@@ -159,6 +220,24 @@ class PlaywrightPage:
 
     def inner_text(self, selector: str) -> str:
         return self._page.locator(selector).first.inner_text()
+
+    def set_input_files(self, selector: str, paths: list[str]) -> None:
+        self._page.locator(selector).first.set_input_files(list(paths))
+
+    def set_files_via_chooser(self, selectors: list[str], paths: list[str]) -> None:
+        with self._page.expect_file_chooser() as chooser:
+            for selector in selectors:
+                self._page.locator(selector).first.click(force=True)
+        chooser.value.set_files(list(paths))
+
+    def remove_elements(self, selector: str) -> None:
+        self._page.evaluate(f"document.querySelectorAll({json.dumps(selector)}).forEach(el => el.remove())")
+
+    def wait_hidden(self, selector: str, timeout_ms: int) -> None:
+        self._page.locator(selector).first.wait_for(state="hidden", timeout=timeout_ms)
+
+    def press_key(self, key: str) -> None:
+        self._page.keyboard.press(key)
 
     def wait_for(self, selector: str, timeout_ms: int) -> None:
         self._page.locator(selector).first.wait_for(state="visible", timeout=timeout_ms)
