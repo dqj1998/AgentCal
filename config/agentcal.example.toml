@@ -60,12 +60,25 @@ domains = ["127.0.0.1", "intranet.example"]
 # outlets = default fan-out when a task does not name them; omit to require explicit ones.
 # Attachments on the calendar event are downloaded via Drive; OAuth needs drive.readonly.
 [agents.marketing]
-outlets = ["x", "linkedin", "medium", "telegraph", "devto", "note"]
+outlets = ["x", "bluesky", "linkedin", "medium", "telegraph", "devto", "note", "substack"]
 
 [outlets.x]
 domains = ["x.com"]
 # Copy language defaults to English (note.com defaults to Japanese).
 # Set language = "ja" here, or put "language" in the task intent, to override it.
+
+# Browser outlet: thread composer on the signed-in bsky.app tab (never opens a new
+# tab). Writes each post with Input.insertText, attaches the cover + ALT to post 1,
+# confirms a new editor before every reply, then Publish posts. Copy is a thread
+# separated by lines containing only ---; each post is limited to 300 graphemes.
+[outlets.bluesky]
+domains = ["bsky.app"]
+# compose_url = "https://bsky.app/"              # override only if needed
+# editor_selector = "div[contenteditable='true']"
+# thread_max_parts = 8
+# max_images = 4
+# max_media_bytes = 1000000                     # one image must be <= 1 MB
+# alt_text = "..."                              # or set "alt_text" in task intent
 
 [outlets.linkedin]
 domains = ["linkedin.com"]
@@ -84,6 +97,18 @@ tags = ["ai", "agents", "architecture", "automation"]
 
 [outlets.note]
 domains = ["note.com", "editor.note.com"]
+
+# Browser outlet: title/subtitle/body on a tiptap editor, then the three-click publish
+# (Continue -> Send to everyone now -> Publish without buttons). Login is reused from the
+# signed-in Chrome profile; the 6-digit email code flow is a one-time human step.
+[outlets.substack]
+domains = ["substack.com"]
+# compose_url = "https://dqj11.substack.com/publish/post"  # pin the publication's editor
+# subtitle = "Originally published on Medium"             # or set "subtitle" in task intent
+# Button labels can be overridden after live calibration:
+# continue_button = "Continue"
+# send_button = "Send to everyone now"
+# no_buttons_button = "Publish without buttons"
 
 # [outlets.telegraph]
 # author_name = "AgentCal"

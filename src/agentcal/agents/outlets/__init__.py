@@ -5,27 +5,33 @@ from urllib.parse import urlparse
 
 from ...runner.protocol import AgentError
 from .base import Outlet, outlet_language
+from .bluesky import BlueskyOutlet
 from .blogger import BloggerOutlet
 from .declarative import BUILTIN_SITES, DeclarativeOutlet
 from .devto import DevtoOutlet
 from .hashnode import HashnodeOutlet
 from .note import NoteOutlet
+from .substack import SubstackOutlet
 from .telegraph import TelegraphOutlet
 
 CODE_OUTLETS = {
+    "bluesky": BlueskyOutlet,
     "blogger": BloggerOutlet,
     "devto": DevtoOutlet,
     "note": NoteOutlet,
     "telegraph": TelegraphOutlet,
     "hashnode": HashnodeOutlet,
+    "substack": SubstackOutlet,
 }
 
 DEFAULT_DOMAINS = {
+    "bluesky": ("bsky.app",),
     "blogger": ("blogger.com", "blogspot.com"),
     "devto": ("dev.to",),
     "note": ("note.com", "editor.note.com"),
     "telegraph": ("api.telegra.ph",),
     "hashnode": ("gql.hashnode.com",),
+    "substack": ("substack.com",),
 }
 
 
