@@ -64,6 +64,7 @@ AST-derived symbol index; Refs = lexical occurrences across src + tests, not LSP
 - DB: `sqlite3` with `isolation_level=None`, WAL, busy_timeout 5s. Multi-statement writes go through `db.tx` (`BEGIN IMMEDIATE` + rollback).
 - Task state changes only through `Fsm`. Task creation goes commands -> `Scheduler.apply_commands`, unique on `idem_key`.
 - Every external side effect is preceded by a claim and a hashed `publish_intent` artifact. Projections are outbox-driven and never block or roll back task progress.
+- Agent-created scheduling notices go to the AgentCal calendar (`core.notice_calendar_id`, empty means the intake `calendar_id`), are titled `[Agent] …`, and carry `[agentcal:retry-notice]`; the poller skips that marker so a notice can never become a task.
 - Attachments are Drive file ids captured from the event, downloaded under `artifacts/<run_id>/attachments`, and handed to the worker as `source_text` plus `images`/`media` paths (images and videos); a scope failure blocks the task instead of publishing without the material.
 - Migrations are append-only numbered files; `schema_migrations.version` marks applied ones.
 - Agents are a code registry (`REGISTRY`) of business roles plus `[agents.<name>]` config; outlets are tools under `agents/outlets/` with `[outlets.<name>]` config; no runtime file drops.
@@ -87,7 +88,7 @@ AST-derived symbol index; Refs = lexical occurrences across src + tests, not LSP
 
 ## COMMANDS
 ```bash
-PYTHONPATH=src:. python3 -m unittest discover -s tests -t .   # 271 tests, offline
+PYTHONPATH=src:. python3 -m unittest discover -s tests -t .   # 299 tests, offline
 python3 -m agentcal --config config/agentcal.toml init-db
 python3 -m agentcal --config config/agentcal.toml tick --once --offline
 python3 -m agentcal --config config/agentcal.toml serve --poll-timeout 20
@@ -96,7 +97,7 @@ Offline quickstart also needs `AGENTCAL_VAULT_HEX` and `AGENTCAL_HMAC_HEX` (32-b
 
 ## NOTES
 - Python >= 3.12 is required (`tomllib`).
-- The suite currently runs 271 tests (2026-11-19); keep the README count in sync when adding tests.
+- The suite currently runs 299 tests (2026-11-20); keep the README count in sync when adding tests.
 - Calendar titles carry the `ac` marker: `ac_prefix.strip_marker` on intake, `canonical_title` on projection.
 - `config/agentcal.toml` is gitignored and contains a live OAuth client secret and calendar id; treat it as a secret, never echo or commit it.
 - `docs/architecture-v4.md` is the decision-complete baseline (Chinese); ADRs 0001-0003 win where they disagree.

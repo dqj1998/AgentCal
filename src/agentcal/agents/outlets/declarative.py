@@ -9,9 +9,31 @@ from urllib.parse import urlparse
 from ...browser.driver import BrowserSession
 from ...runner.protocol import AgentError, Step
 from ..domains import check_domain
-from .base import Outlet, first_line_title
+from .base import (
+    Outlet,
+    canonical_text,
+    draft_text,
+    first_line_title,
+    markdown_to_html,
+    rich_text,
+    strip_numbered_headings,
+)
 
 MEDIUM_DRAFT = re.compile(r"/p/([0-9a-f]+)/(?:edit|submission)")
+_HEADING_TAG = re.compile(r"<h[1-6]>")
+_HEADING_TAGS = ("h2", "h3", "h4")
+_PUBLISH_BLOCKED = re.compile(r"(?i)maximum number of stories|try to publish or schedule again")
+_RETRY_AFTER = re.compile(r"(?i)in\s+(\d+)\s+(day|hour|minute)")
+_RETRY_UNIT_S = {"day": 86400, "hour": 3600, "minute": 60}
+
+
+def retry_after_seconds(notice: str) -> int:
+    """The banner's \"again in 24 hours\" as seconds; a full day when it is silent."""
+    match = _RETRY_AFTER.search(notice or "")
+    if match is None:
+        return 24 * 3600
+    return int(match.group(1)) * _RETRY_UNIT_S[match.group(2).lower()]
+_ALERT_TEXT = """(() => { const el = document.querySelector("[role='alert']"); return el ? el.innerText : ''; })()"""
 
 BUILTIN_SITES = {
     "x": {
@@ -60,14 +82,22 @@ BUILTIN_SITES = {
         # A failed publish must retry the same draft, never open another /new-story tab.
         "reuse_draft": True,
         "file_selector": "input[type='file']",
-        # The file input appears only after the editor's "+" opens the insert menu.
-        "media_open": ["[data-testid='editorAddButton']", "button[data-action='inline-menu-image']"],
-        "media_ready": "figure[data-testid='editorImageParagraph']",
+        # The insert menu's "+" is hover-only and off-screen; a pasted file uploads too.
+        "media_paste": True,
+        # The first image of an empty draft is a leading figure without the
+        # editorImageParagraph testid, so match any uploaded image in the body.
+        "media_ready": "div.postArticle-content figure img[src^='http']",
         "max_images": 6,
         "draft_selector": "div.postArticle-content",
         "title_selector": "h3[data-testid='editorTitleParagraph']",
         "text_selector": "p[data-testid='editorParagraphText']",
         "title_from": "first_line",
+        # LLM copy sometimes numbers section headings; Medium turns them into lists.
+        "strip_numbered_headings": True,
+        # Paste the copy as HTML so Medium renders its own headings and bold runs;
+        # "###" maps to its sub-heading level and "##" to its heading level.
+        "rich_paste": True,
+        "heading_levels": {2: 2, 3: 4},
         "click_before_type": True,
         "paragraphs": True,
         "upload_after": "verify_text",
@@ -87,6 +117,8 @@ BUILTIN_SITES = {
             # The submission page's own button; the hidden header button no longer matches.
             {"op": "publish", "selector": "button:text-is('Publish')"}, 
             {"op": "wait_optional", "selector": "[data-testid='toast']"},
+            # A disabled Publish button or a quota banner must block, never pass.
+            {"op": "verify_published"},
         ],
     },
     "linkedin": {
@@ -163,20 +195,6 @@ def is_video(media: dict) -> bool:
     mime = str(media.get("mime") or "").lower()
     suffix = Path(str(media.get("path") or "")).suffix.lower()
     return mime.startswith(_VIDEO_MIME) or suffix in _VIDEO_SUFFIX
-
-
-_LIST_MARKER = re.compile(r"(?m)^[ \t]*(?:\d+[.)]|[-*•])[ \t]+")
-_ZWSP = "\u200b"
-
-
-def normalize(text: str) -> str:
-    return " ".join((text or "").split())
-
-
-def canonical_text(text: str) -> str:
-    """Comparison form: editor list markers are CSS and absent from innerText."""
-    cleaned = (text or "").replace(_ZWSP, "")
-    return normalize(_LIST_MARKER.sub("", cleaned))
 
 
 def _window(text: str, index: int, before: int = 40, after: int = 60) -> str:
@@ -264,7 +282,12 @@ class DeclarativeOutlet(Outlet):
                 selector = step.target or ""
                 expected = f"{title}\n{body}" if title else body
                 actual = session.read_text(selector)
-                self._content_ready = canonical_text(actual) == canonical_text(expected)
+                compare = self._compare()
+                self._content_ready = compare(actual) == compare(expected)
+                if self._content_ready and self.spec.get("rich_paste"):
+                    # The words can match while the formatting is gone: a draft typed
+                    # before the rich paste carries no headings, so it must be rewritten.
+                    self._content_ready = self._rich_ready(session, body)
                 if not self._content_ready:
                     self._clear_editor(session, selector)
             return None
@@ -273,6 +296,8 @@ class DeclarativeOutlet(Outlet):
                 session.wait_for(step.target or "", 20000)
             except Exception as exc:  # noqa: BLE001 - an absent control is a human hand-off
                 raise AgentError("human_required", f"wait_timeout:{step.target}") from exc
+            # The editor is up: /new-story has redirected, so record the draft now.
+            self._save_draft(session)
             return None
         if step.kind == "thread":
             self._publish_thread(session, self._thread_parts(text), ctx)
@@ -302,20 +327,20 @@ class DeclarativeOutlet(Outlet):
                 self._attach(session, step.target or "", paths)
             return None
         if step.kind == "type_title":
-            if title and not self._content_ready:
+            if title and not self._content_ready and not self._title_ready(session, step.target or "", title):
                 session.type_into(step.target or "", title, click_first=self._click_first())
             return None
         if step.kind == "type_text":
             if not self._content_ready:
-                if self.spec.get("paragraphs"):
-                    session.type_paragraphs(step.target or "", body, click_first=self._click_first())
-                else:
-                    session.type_into(step.target or "", body, click_first=self._click_first())
+                self._type_body(session, step.target or "", title, body)
+                # The editor only mints the /p/<id> URL once the draft is autosaved.
+                self._save_draft(session, tries=16)
             return None
         if step.kind == "verify_text":
             expected = f"{title}\n{body}" if title else body
             actual = session.read_text(step.target or "")
-            if canonical_text(actual) != canonical_text(expected):
+            compare = self._compare()
+            if compare(actual) != compare(expected):
                 raise AgentError("human_required", self._mismatch_detail(session, expected, actual))
             return None
         if step.kind == "wait_optional":
@@ -324,10 +349,55 @@ class DeclarativeOutlet(Outlet):
             except Exception:  # noqa: BLE001 - success does not require the toast
                 return None
             return None
+        if step.kind == "verify_published":
+            self._verify_published(session)
+            return None
         raise AgentError("policy", f"unknown_step:{step.kind}")
 
+    def _verify_published(self, session: BrowserSession) -> None:
+        """A quota banner means the Publish click was refused, not that it worked."""
+        evaluate = getattr(session, "evaluate", None)
+        if not callable(evaluate):
+            return
+        notice = ""
+        try:
+            notice = " ".join(str(evaluate(_ALERT_TEXT) or "").split())
+        except Exception:  # noqa: BLE001 - an unreadable banner only skips the check
+            notice = ""
+        if notice and _PUBLISH_BLOCKED.search(notice):
+            seconds = retry_after_seconds(notice)
+            raise AgentError(
+                "human_required",
+                f"defer:retry_after_s={seconds}:publish_blocked:{notice[:160]}",
+            )
+
+    def _type_body(self, session: BrowserSession, selector: str, title: str, body: str) -> None:
+        if not self.spec.get("paragraphs"):
+            session.type_into(selector, body, click_first=self._click_first())
+            return
+        # One paste, not one Enter per paragraph: the editor re-renders asynchronously
+        # and its caret jumps back to the title, rotating the article.
+        if self.spec.get("rich_paste"):
+            session.paste_html(
+                selector,
+                markdown_to_html(body, self.spec.get("heading_levels")),
+                body,
+                click_first=self._click_first(),
+            )
+        else:
+            session.paste_text(selector, body, click_first=self._click_first())
+        compare = self._compare()
+        expected = f"{title}\n{body}" if title else body
+        target = str(self.spec.get("draft_selector") or selector)
+        sleep = getattr(session, "sleep", None)
+        for _ in range(5):
+            if compare(session.read_text(target)) == compare(expected) or not callable(sleep):
+                return
+            sleep(0.4)  # the editor applies a paste after its own render pass
+
     def _mismatch_detail(self, session: BrowserSession, expected: str, actual: str) -> str:
-        exp, act = canonical_text(expected), canonical_text(actual)
+        compare = self._compare()
+        exp, act = compare(expected), compare(actual)
         index = 0
         limit = min(len(exp), len(act))
         while index < limit and exp[index] == act[index]:
@@ -343,7 +413,10 @@ class DeclarativeOutlet(Outlet):
 
     def _attach(self, session: BrowserSession, selector: str, paths: list[str]) -> None:
         openers = [str(item) for item in (self.spec.get("media_open") or [])]
-        if openers:
+        if self.spec.get("media_paste"):
+            if not self._media_present(session):
+                session.paste_files(paths)
+        elif openers:
             session.upload_via_chooser(openers, paths)
         else:
             session.upload_files(selector, paths)
@@ -356,6 +429,17 @@ class DeclarativeOutlet(Outlet):
                 session.wait_for(ready, 45000)
             except Exception as exc:  # noqa: BLE001 - media must be attached before publishing
                 raise AgentError("human_required", f"media_not_attached:{ready}") from exc
+
+    def _media_present(self, session: BrowserSession) -> bool:
+        """A reused draft already holds its image; pasting again would duplicate it."""
+        ready = str(self.spec.get("media_ready") or "")
+        evaluate = getattr(session, "evaluate", None)
+        if not ready or not callable(evaluate):
+            return False
+        try:
+            return bool(evaluate(f"document.querySelector({json.dumps(ready)}) !== null"))
+        except Exception:  # noqa: BLE001 - an unreadable page just uploads again
+            return False
 
     def _publish_thread(self, session: BrowserSession, parts: list[str], ctx: dict) -> None:
         if not parts:
@@ -398,20 +482,28 @@ class DeclarativeOutlet(Outlet):
         if current.strip():
             session.clear_editor(selector)
 
-    @staticmethod
-    def _clear_editor(session: BrowserSession, selector: str) -> None:
+    def _clear_editor(self, session: BrowserSession, selector: str) -> None:
+        """Clear the body while keeping the title block.
+
+        Deleting the title too makes the editor drop the title element entirely, so
+        the next type_title has no target and the retry dies on a missing selector.
+        Selecting from the title's end keeps the title and deletes everything after it.
+        """
         if not selector:
             return
+        title_selector = str(self.spec.get("title_selector") or selector)
         try:
-            session.evaluate(
-                "(() => { const el = document.querySelector(%s); if (!el) return 'missing'; "
-                "el.focus(); const r = document.createRange(); r.selectNodeContents(el); "
-                "const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); return 'ok'; })()"
-                % json.dumps(selector)
-            )
-        except Exception:  # noqa: BLE001 - older editors expose no selection API path
-            return
+            session.click_selector(title_selector)
+            session.press_key("End")
+        except Exception:  # noqa: BLE001 - an absent title still leaves the body to clear
+            try:
+                session.click_selector(selector)
+            except Exception:  # noqa: BLE001 - an empty draft has nothing to clear
+                return
+        session.press_key("ControlOrMeta+Shift+ArrowDown")
         session.press_key("Backspace")
+        # Media blocks are not text: they survive the delete and republish as copies.
+        session.remove_elements(f"{selector} figure")
 
     def _goto(self, session: BrowserSession, target: str) -> None:
         url = target
@@ -421,28 +513,41 @@ class DeclarativeOutlet(Outlet):
             except OSError:
                 url = target
         session.goto(url)
-        if not self._reused_draft or not self._draft_path:
-            return
-        current = ""
-        try:
-            current = str(session.evaluate("location.href") or "")
-        except Exception:  # noqa: BLE001 - a missing URL only disables draft reuse
-            current = ""
-        if "/edit" not in current:
+        if self._reused_draft and self._draft_path and "/edit" not in self._location(session):
             # The saved draft was published or removed; start a fresh one instead.
             session.goto(str(self.spec["compose_url"]))
+        self._save_draft(session)
 
-    def _save_draft(self, session: BrowserSession) -> None:
+    def _save_draft(self, session: BrowserSession, tries: int = 1) -> None:
+        """Persist the draft id as soon as the editor mints it.
+
+        Recording it only after the prepublish panel means a failure at verify or
+        media upload orphans the draft and every retry opens yet another one.
+        """
         if not self.spec.get("reuse_draft") or self._draft_path is None:
             return
+        sleep = getattr(session, "sleep", None)
+        for _ in range(max(tries, 1)):
+            match = MEDIUM_DRAFT.search(self._location(session))
+            if match:
+                self._draft_path.parent.mkdir(parents=True, exist_ok=True)
+                self._draft_path.write_text(
+                    f"https://medium.com/p/{match.group(1)}/edit", encoding="utf-8"
+                )
+                return
+            if tries <= 1 or not callable(sleep):
+                return
+            sleep(0.5)  # /new-story becomes /p/<id>/edit on the first autosave
+
+    @staticmethod
+    def _location(session: BrowserSession) -> str:
+        evaluate = getattr(session, "evaluate", None)
+        if not callable(evaluate):
+            return ""
         try:
-            current = str(session.evaluate("location.href") or "")
+            return str(evaluate("location.href") or "")
         except Exception:  # noqa: BLE001 - an unreadable URL only disables draft reuse
-            return
-        match = MEDIUM_DRAFT.search(current)
-        if match:
-            self._draft_path.parent.mkdir(parents=True, exist_ok=True)
-            self._draft_path.write_text(f"https://medium.com/p/{match.group(1)}/edit", encoding="utf-8")
+            return ""
 
     def _media(self, ctx: dict) -> list[dict]:
         raw = ctx.get("media")
@@ -470,7 +575,45 @@ class DeclarativeOutlet(Outlet):
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)[:80]
         return Path(str(root)) / "drafts" / f"{name}-{self.name}.txt"
 
+    def _compare(self):
+        """Comparison form matching how the body was written into the editor."""
+        if self.spec.get("rich_paste"):
+            return rich_text
+        return draft_text if self.spec.get("strip_numbered_headings") else canonical_text
+
+    def _title_ready(self, session: BrowserSession, selector: str, title: str) -> bool:
+        """A kept title block already holds the copy's title; retyping would double it."""
+        if not selector:
+            return False
+        try:
+            current = session.read_text(selector)
+        except Exception:  # noqa: BLE001 - a missing title must be typed
+            return False
+        return canonical_text(current) == canonical_text(title)
+
+    def _rich_ready(self, session: BrowserSession, body: str) -> bool:
+        """A reused draft must already show the copy's headings, not only its words."""
+        want = len(_HEADING_TAG.findall(markdown_to_html(body, self.spec.get("heading_levels"))))
+        if not want:
+            return True
+        evaluate = getattr(session, "evaluate", None)
+        if not callable(evaluate):
+            return True
+        selector = str(self.spec.get("draft_selector") or "div.postArticle-content")
+        query = ", ".join(f"{selector} {tag}" for tag in _HEADING_TAGS)
+        try:
+            got = evaluate(f"document.querySelectorAll({json.dumps(query)}).length")
+        except Exception:  # noqa: BLE001 - an uncountable draft only costs a rewrite
+            return True
+        try:
+            return int(got or 0) >= want
+        except (TypeError, ValueError):
+            return True
+
     def _content(self, text: str, fallback_title: str = "") -> tuple[str, str]:
+        # A rich paste keeps its Markdown: the converter renders it into HTML blocks.
+        if self.spec.get("strip_numbered_headings") and not self.spec.get("rich_paste"):
+            text = strip_numbered_headings(text)
         if self.spec.get("title_from") != "first_line":
             return "", text
         head, body = first_line_title(text, max_len=200)

@@ -24,9 +24,11 @@ Run states: `leased | running | blocked | succeeded | failed | orphaned`.
 - `claim` is a CAS on `state='pending' AND not_before<=now`; attempt increments at claim time.
 - `transient` failure retries with backoff 30/120/480 s while `attempt < max_attempts`; otherwise the task fails.
 - `human_required` / `unknown_side_effect` -> `blocked_human` + approval (TTL 86400 s).
+- A time-based refusal is the exception: any agent may raise `AgentError("human_required", "defer:retry_after_s=N:<reason>")` (`publish_blocked:retry_after_s=N` is the pre-rename alias). The executor calls `Fsm.defer`, which requeues the same task at `not_before=now+N`, keeps its attempt, and enqueues a `retry_notice` projection. The projector inserts an `[Agent]`-labelled event on `core.notice_calendar_id` (empty -> the intake `calendar_id`, so everything the agent schedules sits on the AgentCal calendar) whose description carries `[agentcal:retry-notice]`; the poller skips that marker, so a notice is never ingested as a new task.
 - Approve resumes the blocked run when it still exists, else requeues; deny -> `canceled`; `retry` resets attempt to 0 for failed/canceled/blocked.
 - Reconcile on every tick: expire approvals, turn expired leases into `orphaned`, and block as `unknown_side_effect` only when a `publish` step already started/finished; otherwise retry or fail.
-- Missed tasks (`pending`, `attempt=0`, past `due_at + grace_s`) follow `missed_policy`: `run_late` requeues, `ask` blocks.
+- Missed tasks (`pending`, `attempt=0`, past `due_at + grace_s`) follow `missed_policy`: `run_late` requeues, `ask` blocks. A deferred task keeps `attempt>=1`, so a long quota wait is never treated as a miss.
+- A deferred retry reuses the sealed copy and the saved draft: the draft already holds the body and its image, so typing and media upload are skipped until publish.
 - A changed calendar event whose start is in the past never re-runs once it has been ingested: the poller skips it (`skipped_past`, `core.skip_past_reruns`, default true). First-time ingestion of a past event still follows `missed_policy`.
 
 ## CONVENTIONS

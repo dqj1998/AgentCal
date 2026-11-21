@@ -6,6 +6,7 @@ from pathlib import Path
 from agentcal.envelope import sign
 from agentcal.fsm import Fsm
 from agentcal.poller import CalendarPoller
+from agentcal.projector import NOTICE_MARKER
 from agentcal.scheduler import Scheduler
 from agentcal.vault import Vault
 
@@ -55,6 +56,12 @@ class PollerTest(unittest.TestCase):
         self.scheduler.apply_commands()
         titles = [row["title"] for row in self.conn.execute("SELECT title FROM tasks ORDER BY title")]
         self.assertEqual(titles, ["weekly note"] * len(variants))
+
+    def test_agent_retry_notice_is_not_ingested_as_a_task(self):
+        self.cal.add(make_event(event_id="evt_notice", desc=f"[AgentCal 自动创建]\n\n{NOTICE_MARKER}"))
+        stats = self._full_sync()
+        self.assertEqual(stats.skipped_notice, 1)
+        self.assertEqual(self._count("commands"), 0)
 
     def test_t4_tampered_signature_is_rejected(self):
         self.cal.add(make_event(desc=description(env=envelope(tamper=True))))

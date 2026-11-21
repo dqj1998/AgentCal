@@ -9,7 +9,7 @@ from agentcal.agents.outlets import (
     outlet_language,
     outlet_needs_profile,
 )
-from agentcal.agents.outlets.base import first_line_title
+from agentcal.agents.outlets.base import first_line_title, markdown_to_html, rich_text
 from agentcal.agents.outlets.declarative import DeclarativeOutlet, canonical_text
 from agentcal.policy import revoke_domain, trust_domain
 from agentcal.runner.protocol import AgentError
@@ -23,6 +23,7 @@ class FakeSession:
         self.text = ""
         self.parts = []
         self.fields = {}
+        self.html = {}
         self.url = ""
         self.redirect = ""
 
@@ -32,7 +33,9 @@ class FakeSession:
 
     def evaluate(self, script):
         self.calls.append(("evaluate",))
-        return self.url
+        if "location.href" in script:
+            return self.url
+        return ""
 
     def sleep(self, seconds):
         pass
@@ -58,6 +61,27 @@ class FakeSession:
         self.text = text
         self.fields[selector] = text
         self.parts.append(text)
+
+    def paste_text(self, selector, text, *, click_first=False):
+        if click_first:
+            self.calls.append(("click", selector))
+        self.calls.append(("paste", selector))
+        self.text = text
+        self.fields[selector] = text
+        self.parts.append(text)
+
+    def paste_html(self, selector, html, text, *, click_first=False):
+        if click_first:
+            self.calls.append(("click", selector))
+        self.calls.append(("paste_html", selector))
+        self.text = text
+        # The editor renders the HTML back to plain text, so reads see the text.
+        self.fields[selector] = text
+        self.html[selector] = html
+        self.parts.append(text)
+
+    def paste_files(self, paths):
+        self.calls.append(("paste_files", list(paths)))
 
     def read_text(self, selector):
         if selector in self.fields:
@@ -202,12 +226,22 @@ class DeclarativeOutletTest(unittest.TestCase):
         self.assertEqual(ctx.exception.error_class, "human_required")
         self.assertNotIn(("click", "[data-testid='tweetButton']"), self.session.calls)
 
-    def test_verify_accepts_editor_generated_list_markers(self):
+    def test_medium_verify_accepts_rendered_list_items(self):
         outlet = DeclarativeOutlet("medium", {}, {})
         task = {"prompt": "x"}
-        self.session.read_text = lambda selector: "Title\none\n2. two"
+        # A pasted list renders as items without their numbers.
+        self.session.read_text = lambda selector: "Title\none\ntwo"
         step = next(s for s in outlet.steps(task) if s.kind == "verify_text")
         outlet.perform(step, {"task": task, "content": "Title\n1. one\n2. two"})
+
+    def test_medium_verify_rejects_a_body_that_does_not_match(self):
+        outlet = DeclarativeOutlet("medium", {}, {})
+        task = {"prompt": "x"}
+        self.session.read_text = lambda selector: "Title\nwrong words"
+        step = next(s for s in outlet.steps(task) if s.kind == "verify_text")
+        with self.assertRaises(AgentError) as ctx:
+            outlet.perform(step, {"task": task, "content": "Title\nright words"})
+        self.assertEqual(ctx.exception.error_class, "human_required")
 
     def test_content_mismatch_reports_diff_and_draft_url(self):
         outlet = DeclarativeOutlet("medium", {}, {})
@@ -223,10 +257,134 @@ class DeclarativeOutletTest(unittest.TestCase):
         self.assertIn("exp[", message)
         self.assertIn("got[", message)
 
+    def test_medium_pastes_headings_and_bold_as_html_blocks(self):
+        outlet = DeclarativeOutlet("medium", {}, {})
+        task = {"prompt": "x"}
+        copy = (
+            "Title\n\n**Body before.**\n\n---\n\n## 1. First section\n\n---\n\n"
+            "## 2. Second section\n\n> `quoted` after."
+        )
+        steps = outlet.steps(task)
+        context = {"task": task, "content": copy}
+        for step in steps:
+            if step.kind == "verify_text":
+                break
+            outlet.perform(step, context)
+        selector = "p[data-testid='editorParagraphText']"
+        html = self.session.html[selector]
+        self.assertIn("<strong>Body before.</strong>", html)
+        self.assertIn("<h2>First section</h2>", html)
+        self.assertIn("<h2>Second section</h2>", html)
+        self.assertIn("<hr>", html)
+        self.assertIn("<blockquote>", html)
+        self.assertIn("<code>quoted</code>", html)
+        self.assertNotIn("##", html)
+        self.assertNotIn("---", html)
+        self.assertIn("First section", self.session.fields[selector])
+
+    def test_medium_verify_accepts_the_rendered_rich_body(self):
+        outlet = DeclarativeOutlet("medium", {}, {})
+        task = {"prompt": "x"}
+        # What the editor shows after an HTML paste: blocks, no markers.
+        self.session.read_text = lambda selector: "Title\n\nBody.\n\nFirst section\n\nquoted"
+        step = next(s for s in outlet.steps(task) if s.kind == "verify_text")
+        outlet.perform(
+            step,
+            {
+                "task": task,
+                "content": "Title\n\n**Body.**\n\n---\n\n## 1. First section\n\n> `quoted`",
+            },
+        )
+
+    def test_medium_pastes_numbered_paragraphs_as_an_ordered_list(self):
+        outlet = DeclarativeOutlet("medium", {}, {})
+        task = {"prompt": "x"}
+        copy = "Title\n\n1. First\n\n2. Second"
+        steps = outlet.steps(task)
+        context = {"task": task, "content": copy}
+        for step in steps:
+            if step.kind == "verify_text":
+                break
+            outlet.perform(step, context)
+        self.assertEqual(
+            self.session.html["p[data-testid='editorParagraphText']"],
+            "<ol><li>First</li><li>Second</li></ol>",
+        )
+
+    def test_medium_pastes_the_whole_body_in_one_event(self):
+        outlet = DeclarativeOutlet("medium", {}, {})
+        task = {"prompt": "x"}
+        context = {"task": task, "content": "Title\n\nFirst.\n\nSecond."}
+        for step in outlet.steps(task):
+            if step.kind == "verify_text":
+                break
+            outlet.perform(step, context)
+        selector = "p[data-testid='editorParagraphText']"
+        self.assertIn(("paste_html", selector), self.session.calls)
+        self.assertNotIn("paragraphs", [call[0] for call in self.session.calls])
+        self.assertEqual(self.session.html[selector], "<p>First.</p><p>Second.</p>")
+
+    def test_medium_verify_tolerates_editor_typography(self):
+        outlet = DeclarativeOutlet("medium", {}, {})
+        task = {"prompt": "x"}
+        self.session.read_text = lambda selector: "Title\n\nI couldn\u2019t stop \u2014 it was \u201cfrozen\u201d."
+        step = next(s for s in outlet.steps(task) if s.kind == "verify_text")
+        outlet.perform(
+            step,
+            {"task": task, "content": 'Title\n\nI couldn\'t stop\u2014it was "frozen".'},
+        )
+
+    def test_medium_reuse_retypes_a_draft_that_does_not_match(self):
+        root = Path(tempfile.mkdtemp())
+        draft = root / "drafts" / "tsk_9-medium.txt"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("https://medium.com/p/abc123/edit")
+        outlet = DeclarativeOutlet("medium", {}, {"artifacts_dir": str(root)})
+        self.session.url = "https://medium.com/p/abc123/edit"
+        selector = "div.postArticle-content"
+        self.session.fields[selector] = "Title\n\nStale body"
+        task = {"id": "tsk_9", "prompt": "x"}
+        copy = "Title\n\n1. First\n\n2. Second"
+        context = {"task": task, "content": copy}
+        for step in outlet.steps(task):
+            if step.kind == "type_text":
+                outlet.perform(step, context)
+                break
+            outlet.perform(step, context)
+        self.assertIn(("key", "Backspace"), self.session.calls)
+        self.assertIn(("remove", "div.postArticle-content figure"), self.session.calls)
+        self.assertEqual(
+            self.session.html["p[data-testid='editorParagraphText']"],
+            "<ol><li>First</li><li>Second</li></ol>",
+        )
+
     def test_canonical_text_ignores_list_markers_and_guard_space(self):
         self.assertEqual(
             canonical_text("1.\u200b one\n\n2. two"),
             canonical_text("one\n2. two"),
+        )
+
+    def test_markdown_to_html_renders_headings_lists_and_inline_marks(self):
+        html = markdown_to_html(
+            "## Section\n\nA **bold** and *soft* word.\n\n- one\n- two\n\n---\n\n> quoted"
+        )
+        self.assertEqual(
+            html,
+            "<h2>Section</h2>"
+            "<p>A <strong>bold</strong> and <em>soft</em> word.</p>"
+            "<ul><li>one</li><li>two</li></ul>"
+            "<hr>"
+            "<blockquote>quoted</blockquote>",
+        )
+
+    def test_markdown_to_html_remaps_heading_levels_and_escapes_angle_brackets(self):
+        html = markdown_to_html("### 1. Deep <tag>\n\n2. one\n\n3. two", levels={3: 4})
+        self.assertEqual(html, "<h4>Deep &lt;tag&gt;</h4><ol><li>one</li><li>two</li></ol>")
+
+    def test_rich_text_matches_the_words_a_pasted_body_renders(self):
+        self.assertEqual(
+            rich_text("## Section\n\nA **bold** word.\n\n1. one\n\n2. two"),
+            rich_text("Section\n\nA bold word.\n\none\ntwo"),
         )
 
     def test_missing_confirmation_toast_is_tolerated(self):
@@ -299,27 +457,59 @@ class DeclarativeOutletTest(unittest.TestCase):
                 "save_draft",
                 "publish",
                 "wait_optional",
+                "verify_published",
             ],
         )
         context = {"task": task, "content": "我的标题\n\n第一段。", "images": task["images"]}
         for step in steps:
             outlet.perform(step, context)
+        self.assertIn(("paste_files", ["/tmp/a.jpg"]), self.session.calls)
+        self.assertNotIn("chooser", [call[0] for call in self.session.calls])
+        self.assertIn(("wait", "div.postArticle-content figure img[src^='http']"), self.session.calls)
         self.assertNotIn(("clear", "div.postArticle-content"), self.session.calls)
         self.assertIn(("remove", "span.defaultValue"), self.session.calls)
         self.assertIn(("click", "h3[data-testid='editorTitleParagraph']"), self.session.calls)
         self.assertIn(("click", "p[data-testid='editorParagraphText']"), self.session.calls)
         self.assertIn(("key", "Enter"), self.session.calls)
-        self.assertIn(
-            (
-                "chooser",
-                ["[data-testid='editorAddButton']", "button[data-action='inline-menu-image']"],
-                ["/tmp/a.jpg"],
-            ),
-            self.session.calls,
-        )
         self.assertEqual(self.session.text, "第一段。")
         publishes = [step.target for step in steps if step.kind == "publish"]
         self.assertEqual(publishes, ["button[data-action='show-prepublish']", "button:text-is('Publish')"])
+
+    def test_medium_blocks_when_the_publish_quota_banner_is_shown(self):
+        outlet = DeclarativeOutlet("medium", {}, {})
+        task = {"prompt": "x"}
+        self.session.evaluate = lambda script: (
+            "The author of this story has published or scheduled the maximum number of "
+            "stories allowed in the past 24 hours."
+        )
+        step = next(s for s in outlet.steps(task) if s.kind == "verify_published")
+        with self.assertRaises(AgentError) as ctx:
+            outlet.perform(step, {"task": task, "content": "Title\n\nBody"})
+        self.assertEqual(ctx.exception.error_class, "human_required")
+        self.assertIn("defer:retry_after_s=86400", str(ctx.exception))
+
+    def test_publish_quota_banner_yields_its_retry_window(self):
+        from agentcal.agents.outlets.declarative import retry_after_seconds
+
+        self.assertEqual(retry_after_seconds("try again in 24 hours."), 86400)
+        self.assertEqual(retry_after_seconds("try again in 30 minutes."), 1800)
+        self.assertEqual(retry_after_seconds("in 2 days."), 172800)
+        self.assertEqual(retry_after_seconds("no window given"), 86400)
+
+    def test_medium_reuses_the_image_already_in_the_draft(self):
+        outlet = DeclarativeOutlet("medium", {}, {})
+        task = {"prompt": "hello", "images": [{"path": "/tmp/a.jpg", "mime": "image/jpeg"}]}
+        self.session.evaluate = lambda script: "1"
+        step = next(s for s in outlet.steps(task) if s.kind == "upload_files")
+        outlet.perform(step, {"task": task, "content": "hello", "images": task["images"]})
+        self.assertNotIn("paste_files", [call[0] for call in self.session.calls])
+
+    def test_medium_publish_passes_when_no_banner_is_shown(self):
+        outlet = DeclarativeOutlet("medium", {}, {})
+        task = {"prompt": "x"}
+        self.session.evaluate = lambda script: ""
+        step = next(s for s in outlet.steps(task) if s.kind == "verify_published")
+        outlet.perform(step, {"task": task, "content": "Title\n\nBody"})
 
     def test_medium_reuses_its_saved_draft_instead_of_opening_a_new_one(self):
         root = Path(tempfile.mkdtemp())
@@ -332,6 +522,18 @@ class DeclarativeOutletTest(unittest.TestCase):
         outlet.perform(steps[0], {"task": {"id": "tsk_1"}, "content": "Title\n\nBody"})
         self.assertEqual(self.session.calls[0], ("goto", "https://medium.com/p/abc123/edit"))
         self.assertEqual(draft.read_text(), "https://medium.com/p/abc123/edit")
+
+    def test_fresh_medium_draft_is_recorded_before_any_typing(self):
+        root = Path(tempfile.mkdtemp())
+        outlet = DeclarativeOutlet("medium", {}, {"artifacts_dir": str(root)})
+        self.session.redirect = "https://medium.com/p/abc789/edit"
+        task = {"id": "tsk_new", "prompt": "x"}
+        steps = outlet.steps(task)
+        outlet.perform(steps[0], {"task": task, "content": "Title\n\nBody"})
+        self.assertEqual(
+            (root / "drafts" / "tsk_new-medium.txt").read_text(),
+            "https://medium.com/p/abc789/edit",
+        )
 
     def test_medium_reuse_skips_retyping_when_the_draft_already_matches(self):
         root = Path(tempfile.mkdtemp())
@@ -349,7 +551,62 @@ class DeclarativeOutletTest(unittest.TestCase):
         kinds = [call[0] for call in self.session.calls]
         self.assertNotIn("type", kinds)
         self.assertNotIn("paragraphs", kinds)
+        self.assertNotIn("paste", kinds)
+        self.assertNotIn("paste_html", kinds)
         self.assertNotIn("clear", kinds)
+
+    def test_medium_reuse_rewrites_a_draft_whose_headings_are_missing(self):
+        root = Path(tempfile.mkdtemp())
+        draft = root / "drafts" / "tsk_5-medium.txt"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("https://medium.com/p/abc123/edit")
+        outlet = DeclarativeOutlet("medium", {}, {"artifacts_dir": str(root)})
+        self.session.url = "https://medium.com/p/abc123/edit"
+        self.session.fields["div.postArticle-content"] = "Title\n\nBody"
+
+        def evaluate(script):
+            if "location.href" in script:
+                return "https://medium.com/p/abc123/edit"
+            return "0"
+
+        self.session.evaluate = evaluate
+        context = {"task": {"id": "tsk_5"}, "content": "Title\n\n## Section\n\nBody"}
+        for step in outlet.steps({"id": "tsk_5", "prompt": "x"}):
+            outlet.perform(step, context)
+            if step.kind == "type_text":
+                break
+        self.assertIn(("key", "End"), self.session.calls)
+        self.assertIn(("key", "ControlOrMeta+Shift+ArrowDown"), self.session.calls)
+        self.assertIn(("key", "Backspace"), self.session.calls)
+        self.assertNotIn(("key", "ControlOrMeta+A"), self.session.calls)
+        self.assertIn(("remove", "div.postArticle-content figure"), self.session.calls)
+        self.assertIn(("paste_html", "p[data-testid='editorParagraphText']"), self.session.calls)
+
+    def test_medium_reuse_keeps_a_draft_that_already_has_its_headings(self):
+        root = Path(tempfile.mkdtemp())
+        draft = root / "drafts" / "tsk_6-medium.txt"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("https://medium.com/p/abc123/edit")
+        outlet = DeclarativeOutlet("medium", {}, {"artifacts_dir": str(root)})
+        self.session.url = "https://medium.com/p/abc123/edit"
+        self.session.fields["div.postArticle-content"] = "Title\n\nSection\n\nBody"
+
+        def evaluate(script):
+            if "location.href" in script:
+                return "https://medium.com/p/abc123/edit"
+            return "3"
+
+        self.session.evaluate = evaluate
+        self.session.fields["h3[data-testid='editorTitleParagraph']"] = "Title"
+        context = {"task": {"id": "tsk_6"}, "content": "Title\n\n## Section\n\nBody"}
+        for step in outlet.steps({"id": "tsk_6", "prompt": "x"}):
+            outlet.perform(step, context)
+            if step.kind == "type_text":
+                break
+        kinds = [call[0] for call in self.session.calls]
+        self.assertNotIn("clear", kinds)
+        self.assertNotIn("paste_html", kinds)
+        self.assertNotIn(("type", "h3[data-testid='editorTitleParagraph']"), self.session.calls)
 
     def test_medium_saves_the_new_draft_url_for_retries(self):
         root = Path(tempfile.mkdtemp())

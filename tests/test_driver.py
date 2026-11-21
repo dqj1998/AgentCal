@@ -1,6 +1,8 @@
+import tempfile
 import unittest
+from pathlib import Path
 
-from agentcal.browser.driver import BrowserSession, pick_page
+from agentcal.browser.driver import BrowserSession, PlaywrightPage, pick_page
 from agentcal.browser.grounding import Target
 
 
@@ -29,6 +31,17 @@ class FakePage:
     def insert_text(self, text):
         self.text += text
         self.calls.append(("insert", len(text)))
+
+    def paste_text(self, text):
+        self.text += text
+        self.calls.append(("paste", len(text)))
+
+    def paste_html(self, html, text):
+        self.text += text
+        self.calls.append(("paste_html", len(html)))
+
+    def paste_files(self, paths):
+        self.calls.append(("paste_files", list(paths)))
 
     def click(self, selector):
         if self.click_fails:
@@ -141,12 +154,100 @@ class DriverTest(unittest.TestCase):
         self._session(page).upload_via_chooser(["#media", "#photo"], ["/tmp/a.jpg"])
         self.assertEqual(page.calls[-1], ("chooser", ["#media", "#photo"], ["/tmp/a.jpg"]))
 
+    def test_chooser_openers_scroll_then_click_trusted(self):
+        class Locator:
+            def __init__(self, page, selector):
+                self.page = page
+                self.selector = selector
+                self.first = self
+
+            def scroll_into_view_if_needed(self, timeout=None):
+                self.page.calls.append(("scroll", self.selector))
+
+            def click(self, timeout=None):
+                self.page.calls.append(("click", self.selector))
+
+        class ChooserPage:
+            def __init__(self):
+                self.calls = []
+                self.value = self
+
+            def expect_file_chooser(self, timeout=None):
+                self.calls.append(("chooser", timeout))
+                return self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def set_files(self, paths):
+                self.calls.append(("set_files", list(paths)))
+
+            def locator(self, selector):
+                return Locator(self, selector)
+
+        page = ChooserPage()
+        PlaywrightPage(page).set_files_via_chooser(["#media", "#photo"], ["/tmp/a.jpg"])
+        self.assertEqual(
+            page.calls,
+            [
+                ("chooser", 30000),
+                ("scroll", "#media"),
+                ("click", "#media"),
+                ("scroll", "#photo"),
+                ("click", "#photo"),
+                ("set_files", ["/tmp/a.jpg"]),
+            ],
+        )
+
     def test_type_paragraphs_separates_blocks_with_enter(self):
         page = FakePage()
         self._session(page).type_paragraphs("#body", "a\n\nb\n\nc")
         self.assertEqual(
             page.calls,
             [("focus", "#body"), ("insert", 1), ("key", "Enter"), ("insert", 1), ("key", "Enter"), ("insert", 1)],
+        )
+
+    def test_paste_text_focuses_then_dispatches_one_paste(self):
+        page = FakePage()
+        self._session(page).paste_text("#body", "a\n\nb", click_first=True)
+        self.assertEqual(page.calls, [("click", "#body"), ("paste", 4)])
+
+    def test_paste_html_focuses_then_dispatches_one_rich_paste(self):
+        page = FakePage()
+        self._session(page).paste_html("#body", "<h2>Hi</h2>", "Hi", click_first=True)
+        self.assertEqual(page.calls, [("click", "#body"), ("paste_html", 11)])
+
+    def test_paste_html_sends_both_clipboard_flavors(self):
+        class Page:
+            def __init__(self):
+                self.payload = None
+
+            def evaluate(self, script, payload):
+                self.payload = payload
+
+        page = Page()
+        PlaywrightPage(page).paste_html("<h2>Hi</h2>", "Hi")
+        self.assertEqual(page.payload, {"html": "<h2>Hi</h2>", "text": "Hi"})
+
+    def test_paste_files_sends_name_mime_and_bytes(self):
+        path = Path(tempfile.mkdtemp()) / "cover.jpg"
+        path.write_bytes(b"\xff\xd8\xff")
+
+        class Page:
+            def __init__(self):
+                self.payload = None
+
+            def evaluate(self, script, payload):
+                self.payload = payload
+
+        page = Page()
+        PlaywrightPage(page).paste_files([str(path)])
+        self.assertEqual(
+            page.payload,
+            [{"name": "cover.jpg", "type": "image/jpeg", "data": "/9j/"}],
         )
 
     def test_paragraph_typing_guards_editor_auto_numbering(self):

@@ -16,7 +16,7 @@ Subprocess boundary (score 8, distinct domain): Executor spawns `python -m agent
 
 ## CONVENTIONS
 - stdout carries protocol JSON only; diagnostics belong on stderr.
-- Closed error vocabulary: `transient | policy | human_required | unknown_side_effect`.
+- Closed error vocabulary: `transient | policy | human_required | unknown_side_effect`. A `human_required` with detail `defer:retry_after_s=N:<reason>` is a time-based refusal: the executor defers the task to now+N and posts an agent-labelled calendar notice instead of asking a human.
 - A child that exits without `done` raises `RunnerError`; silence for `timeout_s` (default 120 s) raises `RunnerTimeout` and becomes a transient retry.
 - The parent kills and waits for the child in `finally`; children never outlive the tick.
 - `LocalRunner` must mirror `WorkerRunner` exactly; acceptance tests depend on that parity.

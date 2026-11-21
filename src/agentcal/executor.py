@@ -4,8 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .browser.profile import ProfileBusy, ProfileLease
@@ -17,6 +19,19 @@ from .runner.protocol import AgentError
 from .runner.rpc import LocalRunner, RunnerError, WorkerRunner
 
 log = logging.getLogger(__name__)
+
+# Any agent may report a time-based refusal; `publish_blocked:` is the pre-rename alias.
+_DEFER_RETRY = re.compile(r"(?:defer|publish_blocked):retry_after_s=(\d+)")
+MAX_DEFER_S = 7 * 86400
+
+
+def defer_retry_until(detail: str, now: datetime) -> datetime | None:
+    """`defer:retry_after_s=N` becomes a concrete wall-clock retry time."""
+    match = _DEFER_RETRY.search(detail or "")
+    if match is None:
+        return None
+    seconds = min(max(int(match.group(1)), 60), MAX_DEFER_S)
+    return now + timedelta(seconds=seconds)
 
 
 class Executor:
@@ -187,11 +202,16 @@ class Executor:
                     if event.get("ok"):
                         self.fsm.succeed(run["id"])
                     else:
-                        self.fsm.fail(
-                            run["id"],
-                            event.get("error_class") or "transient",
-                            event.get("detail", ""),
-                        )
+                        detail = event.get("detail", "")
+                        retry_at = defer_retry_until(detail, self.clock())
+                        if retry_at is not None:
+                            self.fsm.defer(run["id"], iso(retry_at), detail)
+                        else:
+                            self.fsm.fail(
+                                run["id"],
+                                event.get("error_class") or "transient",
+                                detail,
+                            )
                     return
         except RunnerError as exc:
             log.error("runner failed: %s", exc)

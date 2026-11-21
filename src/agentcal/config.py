@@ -9,6 +9,9 @@ from pathlib import Path
 @dataclass(frozen=True)
 class CoreConfig:
     calendar_id: str = "primary"
+    # Where agent scheduling notices go; empty means the intake calendar itself
+    # (the poller skips anything carrying the notice marker).
+    notice_calendar_id: str = ""
     owner_email: str = ""
     db_path: str = "agentcal.db"
     artifacts_dir: str = "artifacts"
@@ -96,7 +99,7 @@ class AppConfig:
 
 def _core(raw: dict) -> CoreConfig:
     allowed = {
-        "calendar_id", "owner_email", "db_path", "artifacts_dir", "poll_interval_s",
+        "calendar_id", "notice_calendar_id", "owner_email", "db_path", "artifacts_dir", "poll_interval_s",
         "missed_policy", "skip_past_reruns", "grace_s", "lease_ttl_s", "heartbeat_s", "max_attempts",
         "calendar_enabled", "default_agent", "profile_wait_s",
     }

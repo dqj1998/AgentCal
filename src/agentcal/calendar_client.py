@@ -36,6 +36,7 @@ class CalendarTransport(Protocol):
     def list_events(self, calendar_id: str, **kwargs) -> dict: ...
     def get_event(self, calendar_id: str, event_id: str) -> dict: ...
     def patch_event(self, calendar_id: str, event_id: str, body: dict, etag: str) -> dict: ...
+    def insert_event(self, calendar_id: str, body: dict) -> dict: ...
 
 
 class HttpCalendarTransport:
@@ -112,6 +113,18 @@ class HttpCalendarTransport:
             params={"sendUpdates": "none"},
             json=body,
             headers=self._headers(etag),
+        )
+        self._check(response)
+        data = response.json()
+        data.setdefault("etag", response.headers.get("ETag", ""))
+        return data
+
+    def insert_event(self, calendar_id: str, body: dict) -> dict:
+        response = self._client.post(
+            f"{self._base}/calendars/{calendar_id}/events",
+            params={"sendUpdates": "none"},
+            json=body,
+            headers=self._headers(),
         )
         self._check(response)
         data = response.json()

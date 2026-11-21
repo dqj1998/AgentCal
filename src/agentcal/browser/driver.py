@@ -1,9 +1,12 @@
 """Playwright adapter and humanized session. Page protocol is fake-able for tests."""
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import re
 import time
+from pathlib import Path
 from typing import Callable, Protocol
 from urllib.parse import urlparse
 
@@ -24,6 +27,9 @@ class Page(Protocol):
     def type_char(self, char: str) -> None: ...
     def press_backspace(self) -> None: ...
     def insert_text(self, text: str) -> None: ...
+    def paste_text(self, text: str) -> None: ...
+    def paste_html(self, html: str, text: str) -> None: ...
+    def paste_files(self, paths: list[str]) -> None: ...
     def click(self, selector: str) -> None: ...
     def click_by_role(self, role: str, name: str) -> None: ...
     def mouse_click(self, x: float, y: float) -> None: ...
@@ -41,6 +47,42 @@ class Page(Protocol):
 
 _AUTO_NUMBERING = re.compile(r"^(\d+[.)])(\s+)")
 _ZWSP = "\u200b"
+
+_PASTE_SCRIPT = """(text) => {
+  const target = document.activeElement || document.body;
+  const data = new DataTransfer();
+  data.setData('text/plain', text);
+  target.dispatchEvent(new ClipboardEvent('paste', {
+    clipboardData: data, bubbles: true, cancelable: true,
+  }));
+}"""
+
+_PASTE_HTML_SCRIPT = """(payload) => {
+  const target = document.activeElement || document.body;
+  const data = new DataTransfer();
+  data.setData('text/html', payload.html);
+  data.setData('text/plain', payload.text);
+  target.dispatchEvent(new ClipboardEvent('paste', {
+    clipboardData: data, bubbles: true, cancelable: true,
+  }));
+}"""
+
+_PASTE_FILES_SCRIPT = """(payload) => {
+  const active = document.activeElement;
+  const target = active && active.isContentEditable
+    ? active
+    : (document.querySelector("div.postArticle-content") || document.body);
+  const data = new DataTransfer();
+  for (const item of payload) {
+    const binary = atob(item.data);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    data.items.add(new File([bytes], item.name, {type: item.type}));
+  }
+  target.dispatchEvent(new ClipboardEvent('paste', {
+    clipboardData: data, bubbles: true, cancelable: true,
+  }));
+}"""
 
 
 def split_paragraphs(text: str) -> list[str]:
@@ -90,6 +132,40 @@ class BrowserSession:
         else:
             self.page.focus(selector)
         self.page.insert_text(text)
+
+    def paste_files(self, paths: list[str]) -> None:
+        """Paste media at the caret; the editor runs its own uploader.
+
+        The insert-menu route needs a trusted click on a hover-only button that sits
+        off-screen at the caret, and a synthetic click does not open a file chooser.
+        """
+        self.page.paste_files(list(paths))
+
+    def paste_text(self, selector: str, text: str, *, click_first: bool = False) -> None:
+        """Insert a whole multi-paragraph body in one paste event.
+
+        Typing paragraph by paragraph makes every Enter a chance for the editor to
+        re-render and move the caret; Medium then duplicates or rotates the text.
+        """
+        if click_first:
+            self.page.click(selector)
+        else:
+            self.page.focus(selector)
+        self.page.paste_text(text)
+
+    def paste_html(
+        self, selector: str, html: str, text: str, *, click_first: bool = False
+    ) -> None:
+        """Insert a formatted body in one paste event.
+
+        A plain-text paste of Markdown is rendered literally by rich editors; the
+        text/html flavor makes them build real heading, bold, list and quote blocks.
+        """
+        if click_first:
+            self.page.click(selector)
+        else:
+            self.page.focus(selector)
+        self.page.paste_html(html, text)
 
     def type_into(self, selector: str, text: str, *, click_first: bool = False) -> None:
         if click_first:
@@ -206,6 +282,29 @@ class PlaywrightPage:
     def insert_text(self, text: str) -> None:
         self._page.keyboard.insert_text(text)
 
+    def paste_text(self, text: str) -> None:
+        # A synthetic paste event is how the editor's own paste parser sees text;
+        # keyboard.insert_text leaves newlines as empty blocks and the placeholder.
+        self._page.evaluate(_PASTE_SCRIPT, text)
+
+    def paste_html(self, html: str, text: str) -> None:
+        # The rich flavor is what makes the editor build real blocks; the plain
+        # flavor is the fallback for editors that ignore text/html.
+        self._page.evaluate(_PASTE_HTML_SCRIPT, {"html": html, "text": text})
+
+    def paste_files(self, paths: list[str]) -> None:
+        payload = []
+        for raw in paths:
+            path = Path(raw)
+            payload.append(
+                {
+                    "name": path.name,
+                    "type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+                    "data": base64.b64encode(path.read_bytes()).decode("ascii"),
+                }
+            )
+        self._page.evaluate(_PASTE_FILES_SCRIPT, payload)
+
     def click(self, selector: str) -> None:
         self._page.locator(selector).first.click()
 
@@ -225,9 +324,13 @@ class PlaywrightPage:
         self._page.locator(selector).first.set_input_files(list(paths))
 
     def set_files_via_chooser(self, selectors: list[str], paths: list[str]) -> None:
-        with self._page.expect_file_chooser() as chooser:
+        # A chooser only opens for a trusted (CDP) click, and the opener is often
+        # off-screen in a composer (a synthetic el.click() is not a user gesture).
+        with self._page.expect_file_chooser(timeout=30000) as chooser:
             for selector in selectors:
-                self._page.locator(selector).first.click(force=True)
+                locator = self._page.locator(selector).first
+                locator.scroll_into_view_if_needed(timeout=10000)
+                locator.click(timeout=15000)
         chooser.value.set_files(list(paths))
 
     def remove_elements(self, selector: str) -> None:

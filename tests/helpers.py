@@ -91,7 +91,7 @@ class FakeCalendar:
         self.patch_conflicts_remaining = 0
         self.invalid_sync_once = False
         self.rate_limit_once = False
-        self.calls = {"list": 0, "get": 0, "patch": 0}
+        self.calls = {"list": 0, "get": 0, "patch": 0, "insert": 0}
 
     def _stamp(self, event: dict) -> dict:
         self.version += 1
@@ -108,6 +108,12 @@ class FakeCalendar:
         event = self.events[event_id]
         event["status"] = "cancelled"
         self._stamp(event)
+
+    def insert_event(self, calendar_id: str, body: dict) -> dict:
+        self.calls["insert"] = self.calls.get("insert", 0) + 1
+        event = dict(body, calendar_id=calendar_id)
+        event.setdefault("id", f"inserted-{len(self.events) + 1}")
+        return self.add(event)
 
     def list_events(self, calendar_id: str, *, sync_token=None, page_token=None, time_min=None,
                     single_events=True, show_deleted=True, max_results=250) -> dict:
