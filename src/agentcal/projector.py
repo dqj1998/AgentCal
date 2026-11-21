@@ -1,15 +1,18 @@
 """Calendar projection: state -> colorId + run log, never the source of truth."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 import sqlite3
 import uuid
 from datetime import timedelta
+from pathlib import Path
 
 from .ac_prefix import canonical_title
 from .calendar_client import CalendarError, CalendarTransport, PreconditionFailed
-from .clock import iso
+from .clock import iso, parse_iso
 from .config import AppConfig
 from .db import tx
 from .envelope import merge_description
@@ -28,6 +31,17 @@ STATE_COLOR = {
 MAX_PROJECTION_ATTEMPTS = 3
 RETRY_BASE_S = 60
 
+# An agent-created scheduling notice; the poller skips any event carrying the marker.
+NOTICE_MARKER = "[agentcal:retry-notice]"
+NOTICE_SUMMARY = "[Agent] 自动重试"
+NOTICE_MINUTES = 15
+_AGENT_LABEL = re.compile(r"^\[Agent[^\]]*\]\s*")
+
+
+def _notice_id(task_id: str, until: str) -> str:
+    """Deterministic Calendar id (base32hex-safe) so a repeat insert is a 409, not a copy."""
+    return "agentcal" + hashlib.sha256(f"{task_id}:{until}".encode()).hexdigest()[:40]
+
 
 class CalendarProjector:
     def __init__(self, conn: sqlite3.Connection, transport: CalendarTransport | None, cfg: AppConfig, clock):
@@ -44,7 +58,7 @@ class CalendarProjector:
         ).fetchall()
         done = 0
         for row in rows:
-            if self.project_task(row["task_id"]):
+            if self._flush_row(row):
                 with tx(self.conn):
                     self.conn.execute(
                         "DELETE FROM projection_outbox WHERE task_id=? AND kind=?",
@@ -54,6 +68,63 @@ class CalendarProjector:
             else:
                 self._defer(row)
         return done
+
+    def _flush_row(self, row: sqlite3.Row) -> bool:
+        if row["kind"] == "retry_notice":
+            return self.notice_retry(row["task_id"])
+        return self.project_task(row["task_id"])
+
+    def notice_retry(self, task_id: str) -> bool:
+        """Put the scheduled agent retry on the calendar so nobody waits on a human."""
+        if self.transport is None:
+            return True
+        task = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if task is None or task["state"] != "pending" or not task["not_before"]:
+            return True
+        until = task["not_before"]
+        body = {
+            "id": _notice_id(task_id, until),
+            "summary": f"{NOTICE_SUMMARY}：{_AGENT_LABEL.sub('', task['title'] or '')[:120]}",
+            "description": self._notice_text(task, until),
+            "start": {"dateTime": until},
+            "end": {"dateTime": iso(parse_iso(until) + timedelta(minutes=NOTICE_MINUTES))},
+            "transparency": "transparent",
+        }
+        # Notices belong on the AgentCal calendar unless a separate one is configured.
+        calendar = self.cfg.core.notice_calendar_id or self.cfg.core.calendar_id
+        try:
+            self.transport.insert_event(calendar, body)
+        except CalendarError as exc:
+            if getattr(exc, "status", None) == 409:  # the deterministic id already exists
+                return True
+            self._remember_error(task_id, str(exc))
+            return False
+        return True
+
+    def _notice_text(self, task: sqlite3.Row, until: str) -> str:
+        lines = [
+            "[AgentCal 自动创建] 这条是 Agent 操作，不需要你手动处理。",
+            f"{until} 到点时 Agent 会自动重试；成功或再次失败都会通过 Telegram 通知。",
+            "",
+            f"task: {task['id']}",
+            f"title: {task['title'][:200]}",
+        ]
+        if task["outlet"]:
+            lines.append(f"outlet: {task['outlet']}")
+        draft = self._draft_url(task)
+        if draft:
+            lines.append(f"draft: {draft}")
+        lines.extend(["", NOTICE_MARKER])
+        return "\n".join(lines)
+
+    def _draft_url(self, task: sqlite3.Row) -> str:
+        if not task["outlet"]:
+            return ""
+        path = Path(self.cfg.core.artifacts_dir) / "drafts" / f"{task['id']}-{task['outlet']}.txt"
+        try:
+            return path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
 
     def project_task(self, task_id: str) -> bool:
         task = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
@@ -119,15 +190,16 @@ class CalendarProjector:
         artifacts = self.conn.execute(
             "SELECT COUNT(*) AS n FROM artifacts WHERE run_id=?", (run["id"] if run else "",)
         ).fetchone()["n"]
-        return "\n".join(
-            [
-                f"state: {task['state']} | attempt: {task['attempt']} | started: {(run['started_at'] if run else '-') or '-'}",
-                f"step: {step_txt}",
-                f"last_error: {(run['exit_reason'] if run and run['exit_reason'] else '-')}",
-                f"artifacts: {artifacts} files",
-                f"updated: {iso(self.clock())}",
-            ]
-        )
+        lines = [
+            f"state: {task['state']} | attempt: {task['attempt']} | started: {(run['started_at'] if run else '-') or '-'}",
+            f"step: {step_txt}",
+            f"last_error: {(run['exit_reason'] if run and run['exit_reason'] else '-')}",
+            f"artifacts: {artifacts} files",
+        ]
+        if task["state"] == "pending" and task["not_before"] and task["not_before"] > iso(self.clock()):
+            lines.append(f"retry_at: {task['not_before']}")
+        lines.append(f"updated: {iso(self.clock())}")
+        return "\n".join(lines)
 
     def _remember_error(self, task_id: str, message: str) -> None:
         with tx(self.conn):

@@ -16,6 +16,7 @@ from .envelope import b64d, parse_description, verify
 from .fsm import Fsm, new_id
 from .llm.router import LlmUnavailable
 from .policy import Verdict, evaluate_calendar
+from .projector import NOTICE_MARKER
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +25,7 @@ log = logging.getLogger(__name__)
 class PollStats:
     created: int = 0
     skipped_self: int = 0
+    skipped_notice: int = 0
     skipped_past: int = 0
     cancelled: int = 0
     rejected: int = 0
@@ -105,6 +107,9 @@ class CalendarPoller:
         if event.get("status") == "cancelled":
             if self.fsm.cancel_by_event(event_id):
                 stats.cancelled += 1
+            return
+        if NOTICE_MARKER in (event.get("description") or ""):
+            stats.skipped_notice += 1
             return
         if self._is_self_write(event):
             stats.skipped_self += 1

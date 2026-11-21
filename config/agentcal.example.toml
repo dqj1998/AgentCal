@@ -1,5 +1,8 @@
 [core]
 calendar_id = "REPLACE_WITH_AGENTCAL_CALENDAR_ID"
+# Where agent scheduling notices go. Empty = the AgentCal calendar above, so
+# everything the agent schedules lives together; the poller skips notice markers.
+notice_calendar_id = ""
 owner_email = "you@example.com"
 db_path = "agentcal.db"
 artifacts_dir = "artifacts"

@@ -2,8 +2,10 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
+from agentcal.clock import iso
 from agentcal.executor import Executor
 from agentcal.fsm import Fsm
 from agentcal.runner.protocol import AgentError
@@ -20,6 +22,24 @@ class CaptureRunner:
         self.requests.append(request)
         yield {"event": "steps", "steps": []}
         yield {"event": "done", "ok": True}
+
+
+class DeferringRunner:
+    """A worker that reports a time-based refusal instead of asking a human."""
+
+    def __init__(self, detail="defer:retry_after_s=3600:publish_blocked:maximum number of stories"):
+        self.detail = detail
+
+    def run(self, request):
+        yield {"event": "steps", "steps": [{"kind": "verify_published", "target": None}]}
+        yield {"event": "step", "idx": 0, "state": "started"}
+        yield {"event": "step", "idx": 0, "state": "failed", "error_class": "human_required"}
+        yield {
+            "event": "done",
+            "ok": False,
+            "error_class": "human_required",
+            "detail": self.detail,
+        }
 
 
 class FakeFetcher:
@@ -66,6 +86,40 @@ class ExecutorOutletTest(unittest.TestCase):
 
     def _executor(self, runner):
         return Executor(self.conn, self.cfg, self.fsm, self.clock, runner=runner, vault=Vault(VAULT_KEY))
+
+    def test_publish_quota_defers_the_task_instead_of_blocking_it(self):
+        task_id = insert_task(
+            self.conn,
+            self.cfg,
+            agent="marketing",
+            outlet="telegraph",
+            intent={"prompt": "hello", "outlet": "telegraph"},
+        )
+        self.assertEqual(self._executor(DeferringRunner()).run_due(1), 1)
+        row = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        self.assertEqual(row["state"], "pending")
+        self.assertEqual(row["not_before"], iso(self.clock() + timedelta(seconds=3600)))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM approvals").fetchone()[0], 0)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM projection_outbox WHERE kind='retry_notice'"
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_pre_rename_publish_blocked_detail_still_defers(self):
+        insert_task(
+            self.conn,
+            self.cfg,
+            agent="marketing",
+            outlet="telegraph",
+            intent={"prompt": "hello", "outlet": "telegraph"},
+        )
+        runner = DeferringRunner("publish_blocked:retry_after_s=60:quota")
+        self.assertEqual(self._executor(runner).run_due(1), 1)
+        row = self.conn.execute("SELECT * FROM tasks").fetchone()
+        self.assertEqual(row["state"], "pending")
+        self.assertEqual(row["not_before"], iso(self.clock() + timedelta(seconds=60)))
 
     def test_marketing_task_carries_only_its_outlet_domain(self):
         insert_task(

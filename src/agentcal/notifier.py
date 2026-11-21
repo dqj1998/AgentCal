@@ -12,7 +12,7 @@ from .telegram import ChatRateLimiter, TelegramClient, TelegramError, callback_d
 
 log = logging.getLogger(__name__)
 
-ICONS = {"success": "✅", "failed": "❌", "blocked": "⏳", "canceled": "⚪"}
+ICONS = {"success": "✅", "failed": "❌", "blocked": "⏳", "canceled": "⚪", "scheduled": "🗓"}
 
 
 class TelegramNotifier:
@@ -141,6 +141,9 @@ class TelegramNotifier:
                 if task["outlet"]:
                     lines.append(f"outlet: {task['outlet']}")
                 lines.append(str(step["output_ref"])[:300])
+        elif kind == "scheduled":
+            lines.append(f"retry_at: {task['not_before'] or '-'}")
+            lines.append("Agent 会到点自动重试，无需人工操作")
         elif kind == "failed":
             run = self._latest_run(task["id"])
             if run is not None and run["exit_reason"]:

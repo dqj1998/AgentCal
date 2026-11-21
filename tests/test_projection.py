@@ -1,9 +1,10 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from agentcal.envelope import parse_description
-from agentcal.projector import CalendarProjector
+from agentcal.projector import NOTICE_MARKER, CalendarProjector
 
 from tests.helpers import (
     FakeCalendar,
@@ -64,6 +65,53 @@ class ProjectionTest(unittest.TestCase):
         row = self.conn.execute("SELECT * FROM projection_outbox").fetchone()
         self.assertEqual(row["attempts"], 1)
         self.assertGreater(row["next_attempt_at"], "2026-01-01T09:00:00Z")
+
+    def test_retry_notice_is_inserted_as_an_explicit_agent_event(self):
+        task_id = insert_task(
+            self.conn,
+            self.cfg,
+            task_id="tsk_retry",
+            state="pending",
+            not_before="2026-01-02T09:00:00Z",
+        )
+        self.conn.execute(
+            "INSERT INTO projection_outbox(task_id, kind, attempts, next_attempt_at, last_error) "
+            "VALUES(?, 'retry_notice', 0, ?, NULL)",
+            (task_id, "2026-01-01T09:00:00Z"),
+        )
+        self.assertEqual(self.projector.flush(), 1)
+        notice = next(
+            event for event in self.cal.events.values() if "[Agent]" in (event.get("summary") or "")
+        )
+        self.assertEqual(notice["calendar_id"], self.cfg.core.calendar_id)
+        self.assertIn("Agent 操作", notice["description"])
+        self.assertIn(NOTICE_MARKER, notice["description"])
+        self.assertEqual(notice["start"]["dateTime"], "2026-01-02T09:00:00Z")
+        self.assertTrue(notice["id"].startswith("agentcal"))
+        self.assertEqual(self.cal.calls["insert"], 1)
+
+    def test_notice_calendar_can_be_overridden(self):
+        cfg = replace(
+            self.cfg, core=replace(self.cfg.core, notice_calendar_id="notices@example.com")
+        )
+        projector = CalendarProjector(self.conn, self.cal, cfg, self.clock)
+        task_id = insert_task(
+            self.conn,
+            self.cfg,
+            task_id="tsk_retry2",
+            state="pending",
+            not_before="2026-01-02T09:00:00Z",
+        )
+        self.conn.execute(
+            "INSERT INTO projection_outbox(task_id, kind, attempts, next_attempt_at, last_error) "
+            "VALUES(?, 'retry_notice', 0, ?, NULL)",
+            (task_id, "2026-01-01T09:00:00Z"),
+        )
+        self.assertEqual(projector.flush(), 1)
+        notice = next(
+            event for event in self.cal.events.values() if "[Agent]" in (event.get("summary") or "")
+        )
+        self.assertEqual(notice["calendar_id"], "notices@example.com")
 
     def test_task_without_event_is_a_noop(self):
         insert_task(self.conn, self.cfg, event_id=None)

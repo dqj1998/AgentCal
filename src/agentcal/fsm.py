@@ -306,6 +306,38 @@ class Fsm:
             self._enqueue_projection(task_id, now_s)
         return True
 
+    def defer(self, run_id: str, until_s: str, reason: str = "deferred") -> bool:
+        """A time-based refusal: requeue the same task for `until_s`, no human needed.
+
+        The task keeps its attempt count so reconcile never treats the wait as a miss;
+        the retry reuses the same sealed copy and draft.
+        """
+        now_s = iso(self._now())
+        with tx(self.conn):
+            detail = reason[6:] if reason.startswith("defer:") else reason
+            cur = self.conn.execute(
+                "UPDATE runs SET state='failed', ended_at=?, exit_reason=? "
+                "WHERE id=? AND state IN ('leased','running','blocked')",
+                (now_s, f"deferred:{detail}"[:500], run_id),
+            )
+            if cur.rowcount != 1:
+                return False
+            row = self.conn.execute("SELECT task_id FROM runs WHERE id=?", (run_id,)).fetchone()
+            task_id = row["task_id"]
+            self.conn.execute(
+                "UPDATE tasks SET state='pending', not_before=?, due_at=?, updated_at=? WHERE id=?",
+                (until_s, until_s, now_s, task_id),
+            )
+            self.conn.execute(
+                """INSERT INTO projection_outbox(task_id, kind, attempts, next_attempt_at, last_error)
+                   VALUES(?, 'retry_notice', 0, ?, NULL)
+                   ON CONFLICT(task_id, kind) DO UPDATE SET next_attempt_at=excluded.next_attempt_at""",
+                (task_id, now_s),
+            )
+            self._enqueue_projection(task_id, now_s)
+            self._enqueue_notification(task_id, "scheduled", now_s)
+        return True
+
     def cancel_by_event(self, event_id: str, reason: str = "calendar_cancelled") -> bool:
         row = self.conn.execute(
             "SELECT id FROM tasks WHERE event_id=? AND state NOT IN ('success','failed','canceled')",

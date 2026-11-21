@@ -17,6 +17,7 @@ Browser execution helpers (score 10, distinct domain): CDP attach to the user's 
 - `connect()` returns `(PlaywrightPage, handle)`; the caller must keep `handle` alive or the session dies.
 - `pick_page` reuses a tab whose host matches (`owned=False`); borrowed tabs must never be closed.
 - Clicking always hovers first. Text longer than 120 chars is pasted (`insert_text`), not typed.
+- Rich paste parsers (Medium) get whole bodies and media through a synthetic `ClipboardEvent` (`paste_text`/`paste_files`): per-paragraph Enter typing lets the editor re-render and rotate the document, and a synthetic `el.click()` never opens a file chooser.
 - Humanizer functions are pure and take a seeded `random.Random`; tests pass `sleep=lambda s: None` to avoid real delays.
 - Grounding order: a11y `(role, name)` -> selector -> pixels; `to_css` divides by DPR and subtracts `scrollY`.
 - Tabs opened by a run persist in the shared Chrome window; close them when a batch finishes.

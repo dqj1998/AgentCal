@@ -1,7 +1,7 @@
 # tests
 
 ## OVERVIEW
-Offline stdlib-unittest suite (score 15, no conftest, no pytest): 271 tests drive the real FSM, scheduler, executor, and projector against fake transports and a fake clock.
+Offline stdlib-unittest suite (score 15, no conftest, no pytest): 299 tests drive the real FSM, scheduler, executor, and projector against fake transports and a fake clock.
 
 ## WHERE TO LOOK
 | Need | File |

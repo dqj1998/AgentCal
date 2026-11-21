@@ -57,6 +57,30 @@ class FsmTest(unittest.TestCase):
             self.clock.advance(600)
         self.assertEqual(self.fsm.task(task_id)["state"], "failed")
 
+    def test_publish_quota_defers_without_a_human_and_keeps_the_attempt(self):
+        task_id = insert_task(self.conn, self.cfg)
+        run = self.fsm.claim(task_id)
+        self.fsm.start(run["id"])
+        until = "2026-01-02T09:00:00Z"
+        self.assertTrue(self.fsm.defer(run["id"], until, "defer:retry_after_s=86400:publish_blocked"))
+        row = self.fsm.task(task_id)
+        self.assertEqual(row["state"], "pending")
+        self.assertEqual(row["not_before"], until)
+        self.assertEqual(row["due_at"], until)
+        self.assertEqual(row["attempt"], 1)
+        self.assertEqual(count(self.conn, "SELECT COUNT(*) FROM approvals"), 0)
+        self.assertEqual(
+            count(self.conn, "SELECT COUNT(*) FROM projection_outbox WHERE kind='retry_notice'"), 1
+        )
+        self.assertEqual(
+            count(self.conn, "SELECT COUNT(*) FROM notifications WHERE kind='scheduled'"), 1
+        )
+        self.assertEqual(self.fsm.claim_due(1), [])
+        self.clock.advance(86400)
+        self.fsm.reconcile()
+        self.assertEqual(self.fsm.task(task_id)["state"], "pending")
+        self.assertEqual(len(self.fsm.claim_due(1)), 1)
+
     def test_block_then_approve_resumes_run(self):
         task_id = insert_task(self.conn, self.cfg)
         run = self.fsm.claim(task_id)
