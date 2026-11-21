@@ -358,6 +358,110 @@ class DeclarativeOutletTest(unittest.TestCase):
             "<ol><li>First</li><li>Second</li></ol>",
         )
 
+    def test_medium_publish_ready_draft_skips_all_editing(self):
+        root = Path(tempfile.mkdtemp())
+        draft = root / "drafts" / "tsk_ready-medium.txt"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("https://medium.com/p/abc123/edit")
+        draft.with_suffix(".ready").write_text("https://medium.com/p/abc123/edit")
+        outlet = DeclarativeOutlet("medium", {}, {"artifacts_dir": str(root)})
+        kinds = [step.kind for step in outlet.steps({"id": "tsk_ready", "prompt": "x"})]
+        self.assertNotIn("clear_editor", kinds)
+        self.assertNotIn("type_title", kinds)
+        self.assertNotIn("type_text", kinds)
+        self.assertNotIn("verify_text", kinds)
+        self.assertEqual(kinds.count("publish"), 2)
+        self.assertIn("verify_published", kinds)
+
+    def test_medium_marks_a_draft_publish_ready_at_the_prepublish_step(self):
+        root = Path(tempfile.mkdtemp())
+        draft = root / "drafts" / "tsk_mark-medium.txt"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("https://medium.com/p/abc123/edit")
+        outlet = DeclarativeOutlet("medium", {}, {"artifacts_dir": str(root)})
+        self.session.redirect = "https://medium.com/p/abc123/edit"
+        task = {"id": "tsk_mark", "prompt": "x"}
+        for step in outlet.steps(task):
+            outlet.perform(step, {"task": task, "content": "Title\n\nBody"})
+            if step.kind == "save_draft":
+                break
+        ready = draft.with_suffix(".ready")
+        self.assertTrue(ready.exists())
+        self.assertEqual(ready.read_text(), "https://medium.com/p/abc123/edit")
+        # The next run now skips editing.
+        again = DeclarativeOutlet("medium", {}, {"artifacts_dir": str(root)})
+        kinds = [step.kind for step in again.steps(task)]
+        self.assertNotIn("type_text", kinds)
+
+    def test_medium_stale_publish_marker_is_ignored(self):
+        root = Path(tempfile.mkdtemp())
+        draft = root / "drafts" / "tsk_stale-medium.txt"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("https://medium.com/p/newid/edit")
+        draft.with_suffix(".ready").write_text("https://medium.com/p/oldid/edit")
+        outlet = DeclarativeOutlet("medium", {}, {"artifacts_dir": str(root)})
+        kinds = [step.kind for step in outlet.steps({"id": "tsk_stale", "prompt": "x"})]
+        self.assertIn("type_text", kinds)
+
+    def test_medium_recreates_the_body_paragraph_cleared_from_a_reused_draft(self):
+        root = Path(tempfile.mkdtemp())
+        draft = root / "drafts" / "tsk_8-medium.txt"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("https://medium.com/p/abc123/edit")
+        outlet = DeclarativeOutlet("medium", {}, {"artifacts_dir": str(root)})
+        self.session.url = "https://medium.com/p/abc123/edit"
+        self.session.fields["div.postArticle-content"] = "Title\n\nStale body"
+        paragraph = "p[data-testid='editorParagraphText']"
+
+        def evaluate(script):
+            if "location.href" in script:
+                return self.session.url
+            if "querySelector" in script and "editorParagraphText" in script:
+                return False  # the cleared draft has no empty body paragraph yet
+            return False
+
+        self.session.evaluate = evaluate
+        context = {"task": {"id": "tsk_8"}, "content": "Title\n\nFirst.\n\nSecond."}
+        for step in outlet.steps({"id": "tsk_8", "prompt": "x"}):
+            outlet.perform(step, context)
+            if step.kind == "type_text":
+                break
+        calls = self.session.calls
+        title = "h3[data-testid='editorTitleParagraph']"
+        # _clear_editor presses End once; the recovery helper presses it again.
+        self.assertEqual(calls.count(("key", "End")), 2)
+        self.assertEqual(calls.count(("key", "Enter")), 2)
+        self.assertIn(("wait", paragraph), calls)
+        self.assertIn(("paste_html", paragraph), calls)
+        self.assertLess(calls.index(("wait", paragraph)), calls.index(("paste_html", paragraph)))
+
+    def test_medium_keeps_an_existing_body_paragraph(self):
+        root = Path(tempfile.mkdtemp())
+        draft = root / "drafts" / "tsk_10-medium.txt"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("https://medium.com/p/abc123/edit")
+        outlet = DeclarativeOutlet("medium", {}, {"artifacts_dir": str(root)})
+        self.session.url = "https://medium.com/p/abc123/edit"
+        self.session.fields["div.postArticle-content"] = "Title\n\nOld"
+        paragraph = "p[data-testid='editorParagraphText']"
+        self.session.fields[paragraph] = ""
+
+        def evaluate(script):
+            if "location.href" in script:
+                return self.session.url
+            if "querySelector" in script and "editorParagraphText" in script:
+                return True
+            return False
+
+        self.session.evaluate = evaluate
+        context = {"task": {"id": "tsk_10"}, "content": "Title\n\nBody"}
+        for step in outlet.steps({"id": "tsk_10", "prompt": "x"}):
+            outlet.perform(step, context)
+            if step.kind == "type_text":
+                break
+        self.assertNotIn(("wait", paragraph), self.session.calls)
+        self.assertIn(("paste_html", paragraph), self.session.calls)
+
     def test_canonical_text_ignores_list_markers_and_guard_space(self):
         self.assertEqual(
             canonical_text("1.\u200b one\n\n2. two"),
