@@ -25,6 +25,10 @@ _HEADING_TAGS = ("h2", "h3", "h4")
 _PUBLISH_BLOCKED = re.compile(r"(?i)maximum number of stories|try to publish or schedule again")
 _RETRY_AFTER = re.compile(r"(?i)in\s+(\d+)\s+(day|hour|minute)")
 _RETRY_UNIT_S = {"day": 86400, "hour": 3600, "minute": 60}
+# Editing ops skipped when a saved draft is already at the publish stage.
+_PUBLISH_ONLY_SKIP = frozenset(
+    {"clear_editor", "clear_dom", "type_title", "press_enter", "type_text", "verify_text"}
+)
 
 
 def retry_after_seconds(notice: str) -> int:
@@ -231,6 +235,7 @@ class DeclarativeOutlet(Outlet):
         self._draft_path: Path | None = None
         self._reused_draft = False
         self._content_ready = False
+        self._publish_ready = False
 
     def measure(self, text: str) -> int:
         if self.spec.get("thread"):
@@ -251,9 +256,19 @@ class DeclarativeOutlet(Outlet):
         self._draft_path = self._draft_file(task)
         self._reused_draft = bool(self._draft_path and self._draft_path.exists())
         self._content_ready = False
+        self._publish_ready = self._draft_is_publish_ready()
         ops = list(self._ops_for(self.spec))
+        # A draft that reached prepublish needs no rewriting: a retry just opens
+        # it and clicks Publish. Rewriting risks clobbering a good draft.
+        if self._publish_ready:
+            ops = [op for op in ops if op["op"] not in _PUBLISH_ONLY_SKIP]
         media = self._media(task)
-        if media and self.spec.get("file_selector") and not self.spec.get("thread"):
+        if (
+            media
+            and self.spec.get("file_selector")
+            and not self.spec.get("thread")
+            and not self._publish_ready
+        ):
             anchor = str(self.spec.get("upload_after") or "goto")
             at = max((i for i, op in enumerate(ops) if op["op"] == anchor), default=-1) + 1
             ops.insert(at, {"op": "upload_files", "target": self.spec["file_selector"]})
@@ -269,12 +284,16 @@ class DeclarativeOutlet(Outlet):
         title, body = self._content(text, fallback_title)
         if step.kind == "goto":
             self._goto(session, step.target or self.spec["compose_url"])
+            if self._publish_ready and MEDIUM_DRAFT.search(self._location(session)) is None:
+                # The saved draft vanished: never publish a blank story in its place.
+                raise AgentError("human_required", "publish_draft_unavailable")
             return None
         if step.kind == "clear_text":
             self._clear_text(session, step.target or "")
             return None
         if step.kind == "save_draft":
             self._save_draft(session)
+            self._mark_publish_ready(session)
             return None
         if step.kind == "clear_editor":
             # A reused draft already holds the sealed copy; retyping it would duplicate text.
@@ -375,6 +394,9 @@ class DeclarativeOutlet(Outlet):
         if not self.spec.get("paragraphs"):
             session.type_into(selector, body, click_first=self._click_first())
             return
+        # A cleared reused draft has no empty body paragraph yet; recreate it
+        # before a click-first paste waits 30s on a locator Medium never minted.
+        self._ensure_body_paragraph(session, selector)
         # One paste, not one Enter per paragraph: the editor re-renders asynchronously
         # and its caret jumps back to the title, rotating the article.
         if self.spec.get("rich_paste"):
@@ -394,6 +416,38 @@ class DeclarativeOutlet(Outlet):
             if compare(session.read_text(target)) == compare(expected) or not callable(sleep):
                 return
             sleep(0.4)  # the editor applies a paste after its own render pass
+
+    def _ensure_body_paragraph(self, session: BrowserSession, selector: str) -> None:
+        """Give a cleared reused draft a fresh body paragraph before pasting.
+
+        Medium only tags an empty paragraph with editorParagraphText once the
+        caret sits in the body. _clear_editor wipes a reused draft's whole
+        document, so the paragraph the click-first paste wants to click can be
+        gone. Enter at the end of the title makes Medium mint a new one.
+        """
+        evaluate = getattr(session, "evaluate", None)
+        if not callable(evaluate):
+            return
+        try:
+            present = bool(evaluate(f"document.querySelector({json.dumps(selector)}) !== null"))
+        except Exception:  # noqa: BLE001 - an unreadable page still tries the paste
+            return
+        if present:
+            return
+        title_selector = str(self.spec.get("title_selector") or "")
+        try:
+            if title_selector:
+                session.click_selector(title_selector)
+                session.press_key("End")
+                session.press_key("Enter")
+            else:
+                session.click_selector(str(self.spec.get("draft_selector") or selector))
+        except Exception:  # noqa: BLE001 - let the paste itself report a real block
+            return
+        try:
+            session.wait_for(selector, 5000)
+        except Exception:  # noqa: BLE001 - a slow editor still gets the paste attempt
+            pass
 
     def _mismatch_detail(self, session: BrowserSession, expected: str, actual: str) -> str:
         compare = self._compare()
@@ -574,6 +628,37 @@ class DeclarativeOutlet(Outlet):
             return None
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)[:80]
         return Path(str(root)) / "drafts" / f"{name}-{self.name}.txt"
+
+    @staticmethod
+    def _draft_ready_path(draft_path: Path) -> Path:
+        return draft_path.with_suffix(".ready")
+
+    def _draft_is_publish_ready(self) -> bool:
+        """Only a draft that reached prepublish is safe to republish untouched."""
+        if not self.spec.get("reuse_draft") or self._draft_path is None:
+            return False
+        ready = self._draft_ready_path(self._draft_path)
+        if not ready.exists() or not self._draft_path.exists():
+            return False
+        try:
+            saved = self._draft_path.read_text(encoding="utf-8").strip()
+            marked = ready.read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+        return bool(saved) and saved == marked
+
+    def _mark_publish_ready(self, session: BrowserSession) -> None:
+        """The save_draft op sits after the prepublish panel: the draft is ready."""
+        if not self.spec.get("reuse_draft") or self._draft_path is None:
+            return
+        match = MEDIUM_DRAFT.search(self._location(session))
+        if match is None:
+            return
+        url = f"https://medium.com/p/{match.group(1)}/edit"
+        try:
+            self._draft_ready_path(self._draft_path).write_text(url, encoding="utf-8")
+        except OSError:
+            pass
 
     def _compare(self):
         """Comparison form matching how the body was written into the editor."""
