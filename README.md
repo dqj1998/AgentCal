@@ -5,14 +5,14 @@ A local-first, privacy-focused AI Agent platform driven purely by Google Calenda
 ## Status: MVP (M0-M3) implemented
 
 Design baseline: `AgentCal 平台架构设计方案 v4.0.md` in the project root (one level up, next to the v3.0 PDF).
-304 tests, stdlib `unittest`, no network required for the suite.
+332 tests, stdlib `unittest`, no network required for the suite.
 
 Calendar items carry an `ac` marker. Intake accepts `[ac]`, `(ac)`, `ac:`, `ac)`, `【ac】` and similar
 forms, strips it from the task title, and projection rewrites the summary to the canonical `ac: <title>`.
 
 Agents are split by business role (`marketing`, `security-scan`, `noop`). Publishing targets
-(X, Bluesky, Medium, LinkedIn, Blogger, Telegraph, Hashnode, dev.to, note) are **outlets** - tools a
-role agent uses, not agents themselves. X publishes a thread when the copy separates posts with
+(X, Bluesky, Medium, LinkedIn, Blogger, Telegraph, Hashnode, dev.to, note, Substack) are **outlets** - tools a
+role agent uses, not agents themselves. X and Bluesky publish a thread when the copy separates posts with
 `---`. One task targets exactly one outlet so a retry never republishes a platform that already
 succeeded.
 
@@ -41,8 +41,10 @@ succeeded.
 | Outlet fan-out: one command -> one task per outlet, `idem_key` suffixed per outlet | done |
 | Marketing copy route: OpenRouter `deepseek/deepseek-v4.1-flash-1017` | done; key in Keychain `copywrite_key` |
 | Calendar attachments: Drive text + images -> run artifacts -> copy source | done; needs `drive.readonly` (re-run `auth login`) |
-| Outlets: X, Bluesky, Medium, LinkedIn (declarative browser steps) | done (selectors and image file inputs need one live calibration) |
+| Outlets: X, Medium, LinkedIn (declarative browser steps) | done (selectors and image file inputs need one live calibration) |
+| Bluesky outlet: thread composer, cover + ALT on post 1, grapheme limit, no new tabs | done (needs signed-in tab; button labels/URL calibrated via spec) |
 | Outlets: Telegraph (HTTP API), Blogger (iframe `execCommand`), Hashnode (GraphQL) | done (Blogger selectors need first-run calibration) |
+| Substack outlet: tiptap editor, subtitle, three-click publish with the subscribe-buttons dialog | done (needs signed-in profile; button labels/URL calibrated via spec) |
 | Copywrite route over an OpenAI-compatible endpoint (`llm.copywrite_*`) | done; endpoint must be configured |
 | Hashnode outlet | implemented; **blocked by provider** - free API retired 2026-05-13, Pro plan required |
 
@@ -131,11 +133,11 @@ src/agentcal/
   attachments.py                               # Drive files -> run artifacts
   runner/     protocol.py worker.py rpc.py     # subprocess isolation
   agents/     noop.py security_scan.py marketing.py   # role registry
-  agents/outlets/  declarative.py blogger.py telegraph.py hashnode.py devto.py note.py
+  agents/outlets/  declarative.py bluesky.py blogger.py telegraph.py hashnode.py devto.py note.py substack.py
   llm/        router.py copywrite.py schemas.py calibrate.py
   browser/    profile.py humanizer.py grounding.py vision.py
   voice.py cli.py
-tests/                                          # 304 tests
+tests/                                          # 332 tests
 docs/adr/                                       # 0001 truth source, 0002 envelope, 0003 CDP
 ```
 

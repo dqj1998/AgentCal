@@ -1,4 +1,4 @@
-"""Declarative browser outlets: X, Bluesky, Medium and LinkedIn share one step engine."""
+"""Declarative browser outlets: X, Medium and LinkedIn share one step engine."""
 from __future__ import annotations
 
 import json
@@ -61,22 +61,6 @@ BUILTIN_SITES = {
             {"op": "clear_text", "selector": "thread_selector_0"},
             {"op": "thread"},
             {"op": "publish", "selector": "[data-testid='tweetButton']"},
-            {"op": "wait_optional", "selector": "[data-testid='toast']"},
-        ],
-    },
-    "bluesky": {
-        "compose_url": "https://bsky.app/",
-        "max_chars": 300,
-        "file_selector": "input[type='file']",
-        "media_open": ["button[aria-label='Add media to post']"],
-        "media_ready": "[role=dialog] img[src^='data:image']",
-        "max_images": 4,
-        "ops": [
-            {"op": "goto", "target": "compose_url"},
-            {"op": "click", "selector": "button[aria-label='Compose new post']"},
-            {"op": "type_text", "selector": "div[contenteditable='true']"},
-            {"op": "verify_text", "selector": "div[contenteditable='true']"},
-            {"op": "publish", "selector": "button[aria-label='Publish posts']"},
             {"op": "wait_optional", "selector": "[data-testid='toast']"},
         ],
     },
