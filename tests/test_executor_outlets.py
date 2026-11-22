@@ -50,6 +50,7 @@ class FakeFetcher:
         self.calls.append((attachments, run_id))
         return {
             "source_text": "src body",
+            "source_text_verbatim": "verbatim body",
             "images": [{"path": "/tmp/i.jpg", "mime": "image/jpeg", "title": "i"}],
             "media": [
                 {"path": "/tmp/i.jpg", "mime": "image/jpeg", "title": "i"},
@@ -163,6 +164,7 @@ class ExecutorOutletTest(unittest.TestCase):
         self.assertEqual(executor.run_due(1), 1)
         self.assertEqual(fetcher.calls[0][0], attachments)
         self.assertEqual(runner.requests[0]["task"]["source_text"], "src body")
+        self.assertEqual(runner.requests[0]["task"]["source_text_verbatim"], "verbatim body")
         self.assertEqual(runner.requests[0]["task"]["images"][0]["title"], "i")
         self.assertEqual(runner.requests[0]["task"]["media"][1]["mime"], "video/mp4")
 

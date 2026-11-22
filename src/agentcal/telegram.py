@@ -179,7 +179,7 @@ class TelegramChannel:
         command = command.split("@", 1)[0].lower()
         actor = str(user.get("id"))
         if command == "/start" or command == "/help":
-            self._reply(message, "AgentCal\n/task <文本>\n/status\n/approve <id>\n/deny <id>\n/retry <id>\n/cancel <id>")
+            self._reply(message, "AgentCal\n/task <文本>\n/status\n/approve <id>\n/deny <id>\n/retry <id>\n/cancel <id>\n/published <id>")
         elif command == "/status":
             self._reply(message, self._status_text())
         elif command == "/task":
@@ -204,6 +204,9 @@ class TelegramChannel:
         elif command == "/cancel":
             ok = self.fsm.cancel(argument.strip(), actor, "telegram_cancel")
             self._reply(message, "已取消" if ok else "无法取消")
+        elif command == "/published":
+            ok = self.fsm.cancel(argument.strip(), actor, "manually_published")
+            self._reply(message, "已记录人工发布" if ok else "无法记录")
         else:
             self._reply(message, "未知命令，/help 查看")
 

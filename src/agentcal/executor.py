@@ -111,7 +111,7 @@ class Executor:
                 self.fsm.fail(run["id"], "policy", "intent_unreadable")
                 return
 
-        materialized = {"source_text": "", "images": [], "skipped": []}
+        materialized = {"source_text": "", "source_text_verbatim": "", "images": [], "skipped": []}
         attachments = intent.get("attachments") or []
         if attachments and self.attachment_fetcher is not None:
             try:
@@ -145,7 +145,7 @@ class Executor:
                 "event_id": task["event_id"],
                 "prompt": intent.get("prompt", ""),
                 "intent": intent,
-                "source_text": materialized["source_text"],
+                "source_text": materialized["source_text"], "source_text_verbatim": materialized["source_text_verbatim"],
                 "images": materialized["images"],
                 "media": materialized.get("media") or materialized["images"],
             },

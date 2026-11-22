@@ -29,6 +29,10 @@ class NoteOutlet(FakeOutlet):
     name = "note"
 
 
+class MediumLikeOutlet(FakeOutlet):
+    name = "medium"
+
+
 class FakeWriter:
     calls: list = []
 
@@ -111,6 +115,72 @@ class MarketingTest(unittest.TestCase):
         self.assertEqual(self.outlet.seen[0]["media"], media)
         payload = json.loads(Path(results[0]).read_text())
         self.assertEqual(payload["source_chars"], len("attached body"))
+
+    def test_source_as_copy_preserves_attached_markdown(self):
+        source = "# T\n\n## S"
+        self.task["source_text"] = source
+        self.task["intent"]["source_as_copy"] = True
+        results = self._run()
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertEqual(payload["text"], source)
+        self.assertEqual(payload["model"], "source")
+        self.assertEqual(FakeWriter.calls, [])
+
+    def test_configured_source_copy_skips_the_writer(self):
+        source = "# T\n\n## S"
+        self.settings["outlet"] = {"name": "fake"}
+        self.settings["outlets"] = {"fake": {"source_as_copy": True}}
+        self.task["source_text"] = source
+        results = self._run()
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertEqual(payload["text"], source)
+        self.assertEqual(FakeWriter.calls, [])
+
+    def test_file_publish_without_rewrite_intent_uses_verbatim_source(self):
+        source = "# T\n\n## S"
+        self.task["prompt"] = "发布附件内容"
+        self.task["source_text"] = "## a.md\n" + source
+        self.task["source_text_verbatim"] = source
+        results = self._run()
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertEqual(payload["text"], source)
+        self.assertEqual(payload["model"], "source")
+        self.assertEqual(FakeWriter.calls, [])
+
+    def test_rewrite_intent_keeps_the_writer_path(self):
+        source = "# T\n\n## S"
+        self.task["prompt"] = "适当扩写附件内容"
+        self.task["source_text"] = "## a.md\n" + source
+        self.task["source_text_verbatim"] = source
+        results = self._run()
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertEqual(payload["text"], "hello copy")
+        self.assertEqual(FakeWriter.calls[0]["source"], "## a.md\n" + source)
+
+    def test_file_reference_without_source_is_human_required(self):
+        self.task["prompt"] = "发布附件内容"
+        with self.assertRaises(AgentError) as ctx:
+            self._run()
+        self.assertEqual(ctx.exception.error_class, "human_required")
+        self.assertIn("no_source_text", str(ctx.exception))
+
+    def test_explicit_source_flag_false_keeps_the_writer_path(self):
+        source = "# T\n\n## S"
+        self.task["prompt"] = "发布附件内容"
+        self.task["source_text_verbatim"] = source
+        self.task["intent"]["source_as_copy"] = False
+        results = self._run()
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertEqual(payload["text"], "hello copy")
+        self.assertEqual(len(FakeWriter.calls), 1)
+
+    def test_required_structure_rejects_plain_copy(self):
+        self.outlet = MediumLikeOutlet()
+        with self.assertRaises(AgentError) as ctx:
+            self._run()
+        self.assertEqual(ctx.exception.error_class, "policy")
+        self.assertIn("missing_structure", str(ctx.exception))
+        self.assertEqual(FakeWriter.calls[0]["content_format"], "markdown")
 
     def test_retry_reuses_sealed_copy(self):
         self._run()

@@ -86,6 +86,12 @@ domains = ["linkedin.com"]
 
 [outlets.medium]
 domains = ["medium.com"]
+# Medium copy is converted from Markdown to rich-editor HTML, so generation must
+# keep headings, lists and bold markers. Do not switch this back to "plain".
+# content_format = "markdown"
+# require_structure = true
+# Set true to publish attached Markdown verbatim instead of rewriting it with the LLM.
+# source_as_copy = false
 
 [outlets.blogger]
 domains = ["blogger.com", "blogspot.com"]

@@ -521,25 +521,16 @@ class DeclarativeOutlet(Outlet):
             session.clear_editor(selector)
 
     def _clear_editor(self, session: BrowserSession, selector: str) -> None:
-        """Clear the body while keeping the title block.
+        """Clear title and body before retyping a reused draft.
 
-        Deleting the title too makes the editor drop the title element entirely, so
-        the next type_title has no target and the retry dies on a missing selector.
-        Selecting from the title's end keeps the title and deletes everything after it.
+        Selecting from the title's end follows visual lines in the rich editor and can
+        leave a title prefix behind; filling the title element clears the whole block.
         """
         if not selector:
             return
         title_selector = str(self.spec.get("title_selector") or selector)
-        try:
-            session.click_selector(title_selector)
-            session.press_key("End")
-        except Exception:  # noqa: BLE001 - an absent title still leaves the body to clear
-            try:
-                session.click_selector(selector)
-            except Exception:  # noqa: BLE001 - an empty draft has nothing to clear
-                return
-        session.press_key("ControlOrMeta+Shift+ArrowDown")
-        session.press_key("Backspace")
+        session.fill(title_selector, "")
+        session.clear_editor(selector)
         # Media blocks are not text: they survive the delete and republish as copies.
         session.remove_elements(f"{selector} figure")
 

@@ -223,6 +223,21 @@ class TelegramTest(unittest.TestCase):
             self.conn.execute("SELECT COUNT(*) FROM trusted_domains").fetchone()[0], 0
         )
 
+    def test_published_command_terminalizes_a_running_task(self):
+        task_id = insert_task(self.conn, self.cfg)
+        run = self.fsm.claim(task_id)
+        self.fsm.start(run["id"])
+        self.api.updates = [self._message(f"/published {task_id}", message_id=8)]
+        self.channel.poll()
+        self.assertEqual(
+            self.conn.execute("SELECT state FROM tasks WHERE id=?", (task_id,)).fetchone()[0],
+            "canceled",
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT exit_reason FROM runs WHERE id=?", (run["id"],)).fetchone()[0],
+            "manually_published",
+        )
+
     def test_rate_limiter_skips_within_interval(self):
         limiter = ChatRateLimiter(self.clock, min_interval_s=1.0)
         self.assertTrue(limiter.ok(-100))
