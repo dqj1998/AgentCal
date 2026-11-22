@@ -88,7 +88,7 @@ AST-derived symbol index; Refs = lexical occurrences across src + tests, not LSP
 
 ## COMMANDS
 ```bash
-PYTHONPATH=src:. python3 -m unittest discover -s tests -t .   # 299 tests, offline
+PYTHONPATH=src:. python3 -m unittest discover -s tests -t .   # 343 tests, offline
 python3 -m agentcal --config config/agentcal.toml init-db
 python3 -m agentcal --config config/agentcal.toml tick --once --offline
 python3 -m agentcal --config config/agentcal.toml serve --poll-timeout 20
@@ -97,7 +97,7 @@ Offline quickstart also needs `AGENTCAL_VAULT_HEX` and `AGENTCAL_HMAC_HEX` (32-b
 
 ## NOTES
 - Python >= 3.12 is required (`tomllib`).
-- The suite currently runs 299 tests (2026-11-20); keep the README count in sync when adding tests.
+- The suite currently runs 343 tests (2026-11-22); keep the README count in sync when adding tests.
 - Calendar titles carry the `ac` marker: `ac_prefix.strip_marker` on intake, `canonical_title` on projection.
 - `config/agentcal.toml` is gitignored and contains a live OAuth client secret and calendar id; treat it as a secret, never echo or commit it.
 - `docs/architecture-v4.md` is the decision-complete baseline (Chinese); ADRs 0001-0003 win where they disagree.

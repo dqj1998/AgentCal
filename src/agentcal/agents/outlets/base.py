@@ -10,6 +10,7 @@ DEFAULT_LANGUAGE = "en"
 OUTLET_LANGUAGES = {"note": "ja", "note.com": "ja"}
 
 _HEADING = re.compile(r"^#{1,6}\s+")
+_MD_HEADING_LINE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+\S")
 _LIST_MARKER = re.compile(r"(?m)^[ \t]*(?:\d+[.)]|[-*•])[ \t]+")
 _NUMBERED_HEADING = re.compile(r"(?m)^([ \t]*)(\d+[.)])([ \t]+)(?=\S)")
 _MARKDOWN_HEADING = re.compile(r"(?m)^([ \t]*)#{1,6}[ \t]+(?:\d+[.)][ \t]+)?(?=\S)")
@@ -186,7 +187,12 @@ def markdown_to_html(text: str, levels: dict | None = None) -> str:
 
 def rich_text(text: str) -> str:
     """Comparison form for a rich-pasted body: the words the HTML paste renders."""
-    return normalize(strip_numbered_headings(text))
+    return canonical_text(strip_markdown(text))
+
+
+def markdown_has_heading(text: str) -> bool:
+    """Whether copy carries a Markdown heading for the rich paste to render."""
+    return bool(_MD_HEADING_LINE.search(text or ""))
 
 
 def draft_text(text: str) -> str:

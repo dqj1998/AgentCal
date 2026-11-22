@@ -111,6 +111,36 @@ class CopywriterTest(unittest.TestCase):
         self.assertEqual(ctx.exception.error_class, "transient")
         self.assertIn("invalid_output", str(ctx.exception))
 
+    def test_markdown_format_repairs_a_missing_heading(self):
+        calls = []
+
+        def handler(request):
+            calls.append(json.loads(request.content))
+            text = "Body" if len(calls) == 1 else "## Section\n\nBody"
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": json.dumps({"text": text})}}]}
+            )
+
+        result = Copywriter(settings(), client=client(handler)).write(
+            brief="b", title="t", outlet="medium", max_chars=200, content_format="markdown"
+        )
+        self.assertEqual(result["text"], "## Section\n\nBody")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("missing_structure", calls[1]["messages"][-1]["content"])
+
+    def test_two_structureless_markdown_outputs_are_transient(self):
+        def handler(request):
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": json.dumps({"text": "Body"})}}]}
+            )
+
+        with self.assertRaises(AgentError) as ctx:
+            Copywriter(settings(), client=client(handler)).write(
+                brief="b", title="t", outlet="medium", max_chars=200, content_format="markdown"
+            )
+        self.assertEqual(ctx.exception.error_class, "transient")
+        self.assertIn("missing_structure", str(ctx.exception))
+
     def test_default_language_is_english(self):
         seen = {}
 

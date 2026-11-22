@@ -5,7 +5,7 @@ A local-first, privacy-focused AI Agent platform driven purely by Google Calenda
 ## Status: MVP (M0-M3) implemented
 
 Design baseline: `AgentCal 平台架构设计方案 v4.0.md` in the project root (one level up, next to the v3.0 PDF).
-332 tests, stdlib `unittest`, no network required for the suite.
+343 tests, stdlib `unittest`, no network required for the suite.
 
 Calendar items carry an `ac` marker. Intake accepts `[ac]`, `(ac)`, `ac:`, `ac)`, `【ac】` and similar
 forms, strips it from the task title, and projection rewrites the summary to the canonical `ac: <title>`.
@@ -137,7 +137,7 @@ src/agentcal/
   llm/        router.py copywrite.py schemas.py calibrate.py
   browser/    profile.py humanizer.py grounding.py vision.py
   voice.py cli.py
-tests/                                          # 332 tests
+tests/                                          # 343 tests
 docs/adr/                                       # 0001 truth source, 0002 envelope, 0003 CDP
 ```
 

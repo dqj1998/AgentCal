@@ -1,6 +1,7 @@
 """Outlet registry: publishing targets are tools for role agents, not agents themselves."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from ...runner.protocol import AgentError
@@ -23,6 +24,16 @@ CODE_OUTLETS = {
     "hashnode": HashnodeOutlet,
     "substack": SubstackOutlet,
 }
+
+MARKDOWN_OUTLETS = frozenset({"medium"})
+
+
+@dataclass(frozen=True, slots=True)
+class CopyContract:
+    content_format: str
+    require_structure: bool
+    source_as_copy: bool
+
 
 DEFAULT_DOMAINS = {
     "bluesky": ("bsky.app",),
@@ -61,6 +72,16 @@ def outlet_domains(name: str, spec: dict | None = None) -> tuple[str, ...]:
     return ()
 
 
+def outlet_copy_contract(name: str, spec: dict | None = None) -> CopyContract:
+    merged = {**(BUILTIN_SITES.get(name) or {}), **(spec or {})}
+    markdown = name in MARKDOWN_OUTLETS
+    return CopyContract(
+        content_format=str(merged.get("content_format") or ("markdown" if markdown else "plain")),
+        require_structure=bool(merged.get("require_structure", markdown)),
+        source_as_copy=bool(merged.get("source_as_copy") or False),
+    )
+
+
 def outlet_needs_profile(name: str) -> bool:
     if name in BUILTIN_SITES:
         return True
@@ -79,6 +100,7 @@ __all__ = [
     "BUILTIN_SITES",
     "Outlet",
     "build_outlet",
+    "outlet_copy_contract",
     "outlet_domains",
     "outlet_language",
     "outlet_max_chars",

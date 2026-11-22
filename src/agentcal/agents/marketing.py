@@ -9,11 +9,28 @@ from pathlib import Path
 from ..clock import iso, utcnow
 from ..llm.copywrite import Copywriter
 from ..runner.protocol import Agent, AgentError, Step
-from .outlets import build_outlet, outlet_language, outlet_max_chars
+from .outlets import build_outlet, outlet_copy_contract, outlet_language, outlet_max_chars
+from .outlets.base import markdown_has_heading
 
 
 def safe_name(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", value or "")[:100]
+
+
+FILE_REFERENCE = re.compile(r"(附件|文件|md|markdown|attached|attachment)", re.I)
+REWRITE_INTENT = re.compile(
+    r"(扩展|扩写|改写|重写|生成|撰写|创作|润色|优化|缩短|精简|总结|摘要|翻译|改编|延长|"
+    r"expand|generate|rewrite|revise|polish|summari[sz]e|translate|adapt|shorten)",
+    re.I,
+)
+
+
+def _source_copy_flag(value: str | bool | int | None) -> bool | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes"}
 
 
 class MarketingAgent(Agent):
@@ -79,24 +96,46 @@ class MarketingAgent(Agent):
             self._read_copy(path)
             return str(path)
         spec = self._outlet_spec(outlet.name)
+        contract = outlet_copy_contract(outlet.name, spec)
         limit = outlet_max_chars(outlet.name, spec)
         language = self._task_language(task) or outlet_language(outlet.name, spec)
         source = str(task.get("source_text") or "")
-        writer = Copywriter(settings.get("copywrite") or {})
-        result = writer.write(
-            brief=(task.get("prompt") or "").strip(),
-            title=(task.get("title") or "").strip(),
-            outlet=outlet.name,
-            max_chars=limit,
-            content_format=outlet.content_format,
-            language=language,
-            source=source,
-            measure=outlet.measure,
-            length_note=outlet.length_note,
-        )
-        if not result.get("text"):
+        verbatim = str(task.get("source_text_verbatim") or "")
+        intent = task.get("intent") or {}
+        prompt = (task.get("prompt") or "").strip()
+        if FILE_REFERENCE.search(prompt) and not verbatim and not source:
+            raise AgentError("human_required", "no_source_text")
+        explicit_flag = _source_copy_flag(intent.get("source_as_copy", task.get("source_as_copy")))
+        if explicit_flag is not None:
+            source_requested = explicit_flag
+        else:
+            source_requested = contract.source_as_copy or (
+                bool(verbatim) and REWRITE_INTENT.search(prompt) is None
+            )
+        if source_requested:
+            text = verbatim or source.strip()
+            if not text:
+                raise AgentError("policy", "empty_source_text")
+            result = {"text": text, "model": "source"}
+        else:
+            writer = Copywriter(settings.get("copywrite") or {})
+            result = writer.write(
+                brief=prompt,
+                title=(task.get("title") or "").strip(),
+                outlet=outlet.name,
+                max_chars=limit,
+                content_format=contract.content_format,
+                language=language,
+                source=source,
+                measure=outlet.measure,
+                length_note=outlet.length_note,
+            )
+            text = str(result.get("text") or "").strip()
+        if not text:
             raise AgentError("policy", "empty_text")
-        size = outlet.measure(result["text"])
+        if contract.require_structure and not markdown_has_heading(text):
+            raise AgentError("policy", "missing_structure")
+        size = outlet.measure(text)
         if size > limit:
             raise AgentError("policy", f"text_too_long:{size}>{limit}")
         payload = {
@@ -104,9 +143,9 @@ class MarketingAgent(Agent):
             "outlet": outlet.name,
             "title": (task.get("title") or "").strip(),
             "language": language,
-            "text": result["text"],
-            "sha256": hashlib.sha256(result["text"].encode()).hexdigest(),
-            "source_chars": len(source),
+            "text": text,
+            "sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "source_chars": len(text) if source_requested else len(source),
             "model": result.get("model"),
             "prompt_tokens": result.get("prompt_tokens", 0),
             "completion_tokens": result.get("completion_tokens", 0),

@@ -234,6 +234,13 @@ class DeclarativeOutletTest(unittest.TestCase):
         step = next(s for s in outlet.steps(task) if s.kind == "verify_text")
         outlet.perform(step, {"task": task, "content": "Title\n1. one\n2. two"})
 
+    def test_medium_verify_accepts_bullet_lists_rendered_by_editor(self):
+        outlet = DeclarativeOutlet("medium", {}, {})
+        task = {"prompt": "x"}
+        self.session.read_text = lambda selector: "Title\n\nOne\n\nTwo"
+        step = next(s for s in outlet.steps(task) if s.kind == "verify_text")
+        outlet.perform(step, {"task": task, "content": "Title\n\n- One\n\n- Two"})
+
     def test_medium_verify_rejects_a_body_that_does_not_match(self):
         outlet = DeclarativeOutlet("medium", {}, {})
         task = {"prompt": "x"}
@@ -351,7 +358,10 @@ class DeclarativeOutletTest(unittest.TestCase):
                 outlet.perform(step, context)
                 break
             outlet.perform(step, context)
-        self.assertIn(("key", "Backspace"), self.session.calls)
+        title = "h3[data-testid='editorTitleParagraph']"
+        self.assertIn(("fill", title, ""), self.session.calls)
+        self.assertNotIn(("key", "Backspace"), self.session.calls)
+        self.assertEqual(self.session.fields[title], "Title")
         self.assertIn(("remove", "div.postArticle-content figure"), self.session.calls)
         self.assertEqual(
             self.session.html["p[data-testid='editorParagraphText']"],
@@ -428,8 +438,9 @@ class DeclarativeOutletTest(unittest.TestCase):
                 break
         calls = self.session.calls
         title = "h3[data-testid='editorTitleParagraph']"
-        # _clear_editor presses End once; the recovery helper presses it again.
-        self.assertEqual(calls.count(("key", "End")), 2)
+        # The title is filled as a whole; only the recovery helper presses End.
+        self.assertIn(("fill", title, ""), calls)
+        self.assertEqual(calls.count(("key", "End")), 1)
         self.assertEqual(calls.count(("key", "Enter")), 2)
         self.assertIn(("wait", paragraph), calls)
         self.assertIn(("paste_html", paragraph), calls)
@@ -679,10 +690,9 @@ class DeclarativeOutletTest(unittest.TestCase):
             outlet.perform(step, context)
             if step.kind == "type_text":
                 break
-        self.assertIn(("key", "End"), self.session.calls)
-        self.assertIn(("key", "ControlOrMeta+Shift+ArrowDown"), self.session.calls)
-        self.assertIn(("key", "Backspace"), self.session.calls)
-        self.assertNotIn(("key", "ControlOrMeta+A"), self.session.calls)
+        title = "h3[data-testid='editorTitleParagraph']"
+        self.assertIn(("fill", title, ""), self.session.calls)
+        self.assertNotIn(("key", "Backspace"), self.session.calls)
         self.assertIn(("remove", "div.postArticle-content figure"), self.session.calls)
         self.assertIn(("paste_html", "p[data-testid='editorParagraphText']"), self.session.calls)
 

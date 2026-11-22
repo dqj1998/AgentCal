@@ -53,9 +53,10 @@ class AttachmentFetcher:
         self.timeout_s = timeout_s
 
     def materialize(self, attachments: list[dict], run_id: str) -> dict:
-        """Return {"source_text", "images", "skipped"}; raise AgentError when a needed file fails."""
+        """Return source text, verbatim text, media and skipped attachments."""
         dest = self.artifacts_dir / run_id / "attachments"
         texts: list[str] = []
+        verbatim: list[str] = []
         images: list[dict] = []
         media: list[dict] = []
         skipped: list[str] = []
@@ -67,7 +68,9 @@ class AttachmentFetcher:
                 continue
             if _is_text(mime, title):
                 data = self._download(file_id, MAX_TEXT_CHARS * 4, title)
-                texts.append(f"## {title}\n{data.decode('utf-8', 'replace')}")
+                body = data.decode("utf-8", "replace")
+                texts.append(f"## {title}\n{body}")
+                verbatim.append(body)
             elif _is_image(mime, title) or _is_video(mime, title):
                 video = _is_video(mime, title)
                 data = self._download(file_id, MAX_VIDEO_BYTES if video else MAX_IMAGE_BYTES, title)
@@ -82,6 +85,7 @@ class AttachmentFetcher:
                 skipped.append(title)
         return {
             "source_text": "\n\n".join(texts)[:MAX_TEXT_CHARS],
+            "source_text_verbatim": "\n\n".join(verbatim),
             "images": images,
             "media": media,
             "skipped": skipped,

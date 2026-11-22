@@ -39,6 +39,8 @@ class AttachmentFetcherTest(unittest.TestCase):
 
         out = self._fetch(handler)
         self.assertIn("# AgentSafety", out["source_text"])
+        self.assertIn("## AgentSafety.md", out["source_text"])
+        self.assertEqual(out["source_text_verbatim"], "# AgentSafety\n\nbody")
         self.assertEqual(len(out["images"]), 1)
         image = Path(out["images"][0]["path"])
         self.assertTrue(image.exists())

@@ -17,11 +17,14 @@ SYSTEM = (
     "The brief says what the post should achieve; the source is the factual "
     "material to write from. When source material is provided, build the post out of it and do not "
     "invent facts it does not contain. Never copy, restate, summarize, or explain the brief, and "
-    "never mention outlets, character limits, or what you are about to do. Return JSON only: "
+    "never mention outlets, character limits, or what you are about to do. When format is "
+    "markdown, use real Markdown structure: '##' section headings, '-' bullets and '**bold**'. "
+    "Return JSON only: "
     "{\"text\": \"...\"}. Do not add markdown fences, explanations, or a trailing newline."
 )
 
 MAX_SOURCE_CHARS = 60000
+_MD_HEADING_LINE = re.compile(r"(?m)^#{1,6}[ \t]+\S")
 
 # A generated text this close to the brief is the model restating the instruction, not writing copy.
 ECHO_RATIO = 0.5
@@ -85,6 +88,8 @@ class Copywriter:
             content, usage = self._chat(client, payload)
             text = self._extract(content)
             problem = self._check(text, max_chars, brief, measure)
+            if not problem and content_format == "markdown" and not _MD_HEADING_LINE.search(text):
+                problem = "missing_structure"
             if not problem:
                 return {
                     "text": text,
@@ -175,6 +180,7 @@ def _bigrams(text: str) -> set[str]:
 HINTS = {
     "empty_text": "The text must not be empty.",
     "brief_echo": "Write the post itself; do not restate or summarize the brief.",
+    "missing_structure": "Add Markdown section headings starting with ##.",
 }
 
 
