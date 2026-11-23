@@ -24,6 +24,7 @@ class TickReport:
     executed: int = 0
     projected: int = 0
     notified: int = 0
+    campaign: dict = field(default_factory=dict)
 
 
 class Supervisor:
@@ -38,6 +39,7 @@ class Supervisor:
         poller: CalendarPoller | None = None,
         notifier=None,
         clock=utcnow,
+        campaign=None,
     ):
         self.conn = conn
         self.cfg = cfg
@@ -47,6 +49,7 @@ class Supervisor:
         self.projector = projector
         self.poller = poller
         self.notifier = notifier
+        self.campaign = campaign
         self.clock = clock
 
     def tick_once(self) -> TickReport:
@@ -62,10 +65,28 @@ class Supervisor:
                     )
         report.applied = self.scheduler.apply_commands()
         report.executed = self.executor.run_due(limit=2)
+        if self.campaign is not None:
+            report.campaign = self._campaign_tick()
         report.projected = self.projector.flush()
         if self.notifier is not None:
             report.notified = self.notifier.flush()
         return report
+
+    def _campaign_tick(self) -> dict:
+        """Sync results, ingest plans, dispatch approved requests, materialise commands."""
+        result = {
+            "synced": self.campaign.sync_results(),
+            "ingested": self.campaign.ingest_plans(),
+            "dispatched": self.campaign.dispatch_due(),
+        }
+        result["applied"] = self.scheduler.apply_commands()
+        pending = self.campaign.pending_requests()
+        if pending and self.notifier is not None:
+            sent = self.notifier.campaign_summary(pending)
+            if sent:
+                self.campaign.mark_notified(sent)
+                result["summary_sent"] = len(sent)
+        return result
 
     def run_forever(self) -> None:
         while True:

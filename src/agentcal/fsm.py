@@ -281,6 +281,30 @@ class Fsm:
             self._enqueue_notification(task_id, "canceled", now_s)
         return True
 
+    def reschedule(self, task_id: str, due_at: str) -> bool:
+        """Move a still-pending task to a new calendar time (time-only revision).
+
+        The event moved in the calendar but its content is unchanged; no new work
+        should be fanned out, so the existing task simply follows the new schedule.
+        Tasks that already started or reached a decision are left alone.
+
+        Runs inside the caller's transaction (the scheduler wraps command
+        application in one); with no transaction open the single UPDATE autocommits.
+        """
+        now_s = iso(self._now())
+        row = self.conn.execute(
+            "SELECT state, not_before, due_at FROM tasks WHERE id=?", (task_id,)
+        ).fetchone()
+        if row is None or row["state"] != "pending":
+            return False
+        if row["not_before"] == due_at and row["due_at"] == due_at:
+            return False
+        self.conn.execute(
+            "UPDATE tasks SET not_before=?, due_at=?, updated_at=? WHERE id=?",
+            (due_at, due_at, now_s, task_id),
+        )
+        return True
+
     def retry(self, task_id: str, actor: str = "human") -> bool:
         """Human override: failed/canceled/blocked -> pending with a fresh attempt budget."""
         now_s = iso(self._now())

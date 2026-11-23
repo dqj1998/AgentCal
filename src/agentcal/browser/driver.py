@@ -389,4 +389,12 @@ def connect(
     else:
         context = handle.chromium.launch_persistent_context(profile_dir, headless=False)
     page, owned = pick_page(context, preferred_host)
+    # A borrowed CDP tab may be in the background; mouse actions (hover/click)
+    # silently time out there until the tab is foregrounded.
+    bring = getattr(page, "bring_to_front", None)
+    if callable(bring):
+        try:
+            bring()
+        except Exception:  # noqa: BLE001 - a failed focus still allows keyboard paths
+            pass
     return PlaywrightPage(page, owned=owned), handle

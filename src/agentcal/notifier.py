@@ -47,6 +47,41 @@ class TelegramNotifier:
             )
         return True
 
+    def campaign_summary(self, rows) -> list[str]:
+        """One card listing proposed campaign requests; returns the request ids actually sent."""
+        if self.client is None or not rows:
+            return []
+        chat = next(iter(self.cfg.policy.allowed_chats), None)
+        if chat is None or not self.limiter.ok(chat):
+            return []
+        batch = list(rows)[:8]
+        lines = [f"\U0001f5d3 营销计划：{len(batch)} 条待批准请求"]
+        keyboard = []
+        for row in batch:
+            lines.append(
+                f"- {row['outlet']} | {row['title'][:60]} | due {str(row['due_at'])[:16]}"
+            )
+            self._register_campaign_callback(row["id"])
+            keyboard.append(
+                [
+                    {"text": f"批准 {row['outlet']}", "callback_data": callback_data("c", row["id"], "a")},
+                    {"text": "拒绝", "callback_data": callback_data("c", row["id"], "d")},
+                ]
+            )
+        try:
+            self.client.send_message(chat, "\n".join(lines), keyboard={"inline_keyboard": keyboard})
+        except TelegramError as exc:
+            log.warning("campaign summary failed: %s", exc)
+            return []
+        return [row["id"] for row in batch]
+
+    def _register_campaign_callback(self, request_id: str) -> None:
+        with tx(self.conn):
+            self.conn.execute(
+                "INSERT OR REPLACE INTO tg_campaign_callbacks(short_id, request_id, created_at) VALUES(?,?,?)",
+                (short_id(request_id), request_id, iso(self.clock())),
+            )
+
     def flush(self, limit: int = 10) -> int:
         if self.client is None:
             with tx(self.conn):

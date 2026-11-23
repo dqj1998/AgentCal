@@ -1,6 +1,7 @@
 """Bluesky outlet: a thread composer driven by the logged-in CDP tab (readme §五)."""
 from __future__ import annotations
 
+import io
 import json
 import re
 import unicodedata
@@ -19,6 +20,20 @@ MEDIA_ADD = '[aria-label="Add media to post"]'
 MEDIA_READY = 'img[src^="data:image"]'
 THREAD_ADD = '[aria-label="Add another post to thread"]'
 PUBLISH = 'button[aria-label="Publish posts"]'
+
+# A failed run leaves the compose modal open; its backdrop swallows every hover.
+CLEAR_STALE_COMPOSER = """(() => {
+  let clicks = 0;
+  for (const d of [...document.querySelectorAll('[role=dialog][aria-modal=true]')]) {
+    const compose = !!d.querySelector('[aria-label="Add media to post"]');
+    const buttons = [...d.querySelectorAll('button')].map(b => (b.innerText || '').trim());
+    const want = buttons.includes('Discard') ? 'Discard' : (compose && buttons.includes('Cancel') ? 'Cancel' : '');
+    if (!want) continue;
+    const btn = [...d.querySelectorAll('button')].find(b => (b.innerText || '').trim() === want);
+    if (btn) { btn.click(); clicks++; }
+  }
+  return clicks;
+})()"""
 
 _THREAD_BREAK = re.compile(r"(?m)^[ \t]*---[ \t]*$")
 _VS = frozenset(range(0xFE00, 0xFE10)) | frozenset(range(0xE0100, 0xE01F0))
@@ -104,6 +119,47 @@ def thread_parts(text: str) -> list[str]:
     return [part.strip() for part in _THREAD_BREAK.split(text or "") if part.strip()]
 
 
+def shrink_image(path: str, max_bytes: int) -> str | None:
+    """Return a JPEG copy of an oversized image that fits Bluesky's media cap.
+
+    Pillow is an optional extra: when unavailable the caller keeps the existing
+    human_required path instead of silently publishing without the cover.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    src = Path(path)
+    try:
+        with Image.open(src) as image:
+            image.load()
+            if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+                rgba = image.convert("RGBA")
+                base = Image.new("RGB", rgba.size, (255, 255, 255))
+                base.paste(rgba, mask=rgba.getchannel("A"))
+            else:
+                base = image.convert("RGB")
+            for scale in (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2):
+                sized = (
+                    base
+                    if scale == 1.0
+                    else base.resize(
+                        (max(1, int(base.width * scale)), max(1, int(base.height * scale))),
+                        Image.LANCZOS,
+                    )
+                )
+                for quality in (85, 75, 65):
+                    buf = io.BytesIO()
+                    sized.save(buf, format="JPEG", quality=quality, optimize=True)
+                    if buf.tell() <= max_bytes:
+                        out = src.with_name(f"{src.stem}-bluesky.jpg")
+                        out.write_bytes(buf.getvalue())
+                        return str(out)
+    except Exception:  # noqa: BLE001 - unreadable image keeps the human gate
+        return None
+    return None
+
+
 def make_session(settings: dict) -> BrowserSession:
     from ...browser.driver import connect
 
@@ -163,6 +219,7 @@ class BlueskyOutlet(Outlet):
             raise AgentError("policy", "empty_text")
         task = ctx.get("task") or {}
         if step.kind == "compose":
+            self._clear_stale_composer(session)
             session.click_selector(step.target or COMPOSE)
             return None
         if step.kind == "thread":
@@ -175,6 +232,18 @@ class BlueskyOutlet(Outlet):
         if step.kind == "verify":
             return self._verify(session, text, ctx)
         raise AgentError("policy", f"unknown_step:{step.kind}")
+
+    @staticmethod
+    def _clear_stale_composer(session: BrowserSession, attempts: int = 3) -> None:
+        """Close a compose modal left by a failed run (Cancel -> Discard)."""
+        for _ in range(max(attempts, 1)):
+            try:
+                clicks = int(session.evaluate(CLEAR_STALE_COMPOSER) or 0)
+            except (TypeError, ValueError):  # no dialog API on a stub session
+                return
+            if not clicks:
+                return
+            session.sleep(0.5)
 
     def _write_thread(self, session: BrowserSession, text: str, ctx: dict) -> None:
         parts = thread_parts(text)
@@ -276,6 +345,8 @@ class BlueskyOutlet(Outlet):
             if not path:
                 continue
             try:
+                if Path(path).stat().st_size > self.max_media_bytes and not self._is_video(item):
+                    path = shrink_image(path, self.max_media_bytes) or path
                 if Path(path).stat().st_size > self.max_media_bytes:
                     continue
             except OSError:

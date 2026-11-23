@@ -22,7 +22,13 @@ class SchedulerFanoutTest(unittest.TestCase):
         self.scheduler = Scheduler(self.conn, self.cfg, self.fsm, self.clock, self.vault)
 
     def _command(
-        self, agent="marketing", outlets=None, idem="cal:evt1:v1", language=None, prompt="hello"
+        self,
+        agent="marketing",
+        outlets=None,
+        idem="cal:evt1:v1",
+        language=None,
+        prompt="hello",
+        due_at=None,
     ):
         parsed = {
             "title": "post",
@@ -33,6 +39,8 @@ class SchedulerFanoutTest(unittest.TestCase):
         }
         if language:
             parsed["language"] = language
+        if due_at:
+            parsed["due_at"] = due_at
         self.conn.execute(
             """INSERT INTO commands(id, idem_key, source, actor_id, raw_ref, parsed_json,
                  signature_ok, policy_verdict, received_at, applied_at)
@@ -146,6 +154,50 @@ class SchedulerFanoutTest(unittest.TestCase):
             "SELECT outlet, state FROM tasks WHERE idem_key LIKE 'cal:evt1:v2%'"
         ).fetchall()
         self.assertEqual([(row["outlet"], row["state"]) for row in rows], [("medium", "pending")])
+
+    def test_time_only_revision_reschedules_pending_tasks_without_new_work(self):
+        self._command(outlets=["x", "medium"], due_at="2026-01-01T08:00:00Z")
+        self.scheduler.apply_commands()
+        self._command(
+            outlets=["x", "medium"], idem="cal:evt1:v2", due_at="2026-01-01T11:30:00Z"
+        )
+        self.assertEqual(self.scheduler.apply_commands(), 0)
+        rows = self.conn.execute(
+            "SELECT outlet, not_before, due_at FROM tasks ORDER BY outlet"
+        ).fetchall()
+        self.assertEqual(
+            [(row["outlet"], row["not_before"], row["due_at"]) for row in rows],
+            [
+                ("medium", "2026-01-01T11:30:00Z", "2026-01-01T11:30:00Z"),
+                ("x", "2026-01-01T11:30:00Z", "2026-01-01T11:30:00Z"),
+            ],
+        )
+
+    def test_time_only_revision_leaves_started_and_decided_tasks_alone(self):
+        self._command(
+            outlets=["x", "medium", "linkedin"], due_at="2026-01-01T08:00:00Z"
+        )
+        self.scheduler.apply_commands()
+        self._finish(
+            self.conn.execute("SELECT id FROM tasks WHERE outlet='x'").fetchone()["id"], "success"
+        )
+        self._finish(
+            self.conn.execute("SELECT id FROM tasks WHERE outlet='medium'").fetchone()["id"],
+            "blocked",
+        )
+        self._command(
+            outlets=["x", "medium", "linkedin"],
+            idem="cal:evt1:v2",
+            due_at="2026-01-01T12:00:00Z",
+        )
+        self.assertEqual(self.scheduler.apply_commands(), 0)
+        rows = {
+            row["outlet"]: row
+            for row in self.conn.execute("SELECT outlet, not_before, due_at FROM tasks")
+        }
+        self.assertEqual(rows["x"]["due_at"], "2026-01-01T08:00:00Z")
+        self.assertEqual(rows["medium"]["due_at"], "2026-01-01T08:00:00Z")
+        self.assertEqual(rows["linkedin"]["due_at"], "2026-01-01T12:00:00Z")
 
     def test_changed_content_fans_out_again(self):
         self._command(outlets=["x", "medium"])

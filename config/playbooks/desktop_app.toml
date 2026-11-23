@@ -1,0 +1,39 @@
+version = 1
+
+[[channel]]
+name = "landing_page"
+stage = "launch"
+automation = "assist"
+cadence = "monthly"
+notes = "Improve the landing page and conversion copy."
+
+[[channel]]
+name = "long_form"
+stage = "content"
+automation = "auto"
+outlet = "medium"
+cadence = "weekly"
+notes = "Publish a technical or use-case article."
+
+[[channel]]
+name = "syndication"
+stage = "content"
+automation = "auto"
+outlet = "telegraph"
+cadence = "weekly"
+notes = "Syndicate the long-form article to a low-risk outlet."
+
+[[channel]]
+name = "social"
+stage = "social"
+automation = "auto"
+outlets = ["x", "linkedin"]
+cadence = "weekly"
+notes = "Post a short thread or product update."
+
+[[channel]]
+name = "outreach"
+stage = "launch"
+automation = "assist"
+cadence = "weekly"
+notes = "Draft design-partner outreach for human review."

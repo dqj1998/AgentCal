@@ -4,7 +4,7 @@ import unittest
 
 import agentcal.agents.outlets.substack as substack
 from agentcal.agents.outlets import build_outlet, outlet_domains, outlet_needs_profile
-from agentcal.agents.outlets.substack import NO_BUTTONS, SubstackOutlet
+from agentcal.agents.outlets.substack import NO_BUTTONS, TITLE, SubstackOutlet
 from agentcal.runner.protocol import AgentError
 
 _WANT = re.compile(r'const want = ("(?:[^"\\]|\\.)*");')
@@ -56,6 +56,16 @@ class FakeSession:
 
     def fill(self, selector, text, *, click_first=True):
         self.calls.append(("fill", selector, text))
+        if selector == TITLE:
+            self.title_value = text
+
+    def click_by_role(self, role, name):
+        self.calls.append(("role_click", role, name))
+        if self.click_result != "ok":
+            raise LookupError(name)
+        self.clicked.append(name)
+        if name in self.publish_texts and self.click_result == "ok":
+            self.url = _PUBLISHED
 
     def clear_editor(self, selector):
         self.calls.append(("clear", selector))
@@ -157,6 +167,25 @@ class SubstackOutletTest(unittest.TestCase):
         self.assertEqual(ctx.exception.error_class, "human_required")
         self.assertIn("substack_publish_not_confirmed", str(ctx.exception))
 
+    def test_share_center_confirms_publication_and_returns_post_url(self):
+        original = self.session.evaluate
+        share = "https://dqj11.substack.com/publish/posts/detail/123/share-center"
+        post = "https://dqj11.substack.com/p/two-clocks-a-12-week-pi-around-a"
+
+        def evaluate(script):
+            if "location.href" in script:
+                return share
+            if "outerHTML" in script:
+                return f'<a href="{post}?utm_campaign=post">View post</a>'
+            if "document.body.innerText" in script:
+                return "Two Clocks\nPublished at 10:01 AM"
+            return original(script)
+
+        self.session.evaluate = evaluate
+        self.session.publish_texts = {"Send to everyone now", NO_BUTTONS}
+        results = self._run(self._outlet())
+        self.assertEqual(results[-1], post)
+
     def test_custom_compose_url_and_buttons_from_spec(self):
         spec = {
             "compose_url": "https://dqj11.substack.com/publish/post",
@@ -173,6 +202,22 @@ class SubstackOutletTest(unittest.TestCase):
         self.assertIn("Next", self.session.clicked)
         self.assertIn("Publish now", self.session.clicked)
         self.assertIn("Just publish", self.session.clicked)
+
+    def test_send_retries_until_the_dialog_appears(self):
+        original = self.session.evaluate
+        attempts = {"n": 0}
+
+        def flaky(script):
+            if 'const want = "Send to everyone now"' in script:
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    return "missing"
+            return original(script)
+
+        self.session.evaluate = flaky
+        self.session.publish_texts = {"Send to everyone now", NO_BUTTONS}
+        self._run(self._outlet())
+        self.assertGreaterEqual(attempts["n"], 3)
 
     def test_task_title_is_used_when_copy_has_no_title_line(self):
         self._run(self._outlet(), content="Body only.")
