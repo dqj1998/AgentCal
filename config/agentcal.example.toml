@@ -103,13 +103,19 @@ tags = ["ai", "agents", "architecture", "automation"]
 
 [outlets.note]
 domains = ["note.com", "editor.note.com"]
+language = "ja"
+# note.com is a Japanese publication: rewrite the source into Japanese instead
+# of publishing the attached Markdown verbatim (also enforced in code).
+source_as_copy = false
 
 # Browser outlet: title/subtitle/body on a tiptap editor, then the three-click publish
 # (Continue -> Send to everyone now -> Publish without buttons). Login is reused from the
 # signed-in Chrome profile; the 6-digit email code flow is a one-time human step.
 [outlets.substack]
 domains = ["substack.com"]
-# compose_url = "https://dqj11.substack.com/publish/post"  # pin the publication's editor
+# The generic https://substack.com/publish/post redirects to the public discover
+# page; pin the publication-scoped URL to reach the compose editor.
+compose_url = "https://dqj11.substack.com/publish/post"
 # subtitle = "Originally published on Medium"             # or set "subtitle" in task intent
 # Button labels can be overridden after live calibration:
 # continue_button = "Continue"
@@ -123,3 +129,21 @@ domains = ["substack.com"]
 
 # [outlets.hashnode]
 # publication_id = "..."             # provider requires a Pro plan since 2026-05-13
+
+# Campaign planner: product profiles in config/products, playbooks in config/playbooks.
+# The planner only writes publish_requests; approved requests are handed to the
+# existing marketing agent as ordinary tasks.
+[campaign]
+products_dir = "config/products"
+playbooks_dir = "config/playbooks"
+approval_mode = "auto_low_risk"       # propose | auto_low_risk
+auto_outlets = ["telegraph", "blogger", "substack", "hashnode"]
+daily_cap = 2
+weekly_cap = 8
+outlet_cooldown_h = 12
+# planner_base_url = "http://127.0.0.1:11434/v1"
+# planner_model = "qwen3:8b"
+# planner_key = "copywrite_key"
+# planner_timeout_s = 120.0
+# planner_price_in_per_1k = 0.0
+# planner_price_out_per_1k = 0.0

@@ -15,6 +15,7 @@ SAVE = "\u4e0b\u66f8\u304d\u4fdd\u5b58"
 TO_PUBLISH = "\u516c\u958b\u306b\u9032\u3080"
 PUBLISH = "\u6295\u7a3f\u3059\u308b"
 UPDATED = "\u66f4\u65b0\u3059\u308b"
+PUBLISHED = "\u8a18\u4e8b\u304c\u516c\u958b\u3055\u308c\u307e\u3057\u305f"
 
 CLICK_TEXT = """(() => {
   const want = %s;
@@ -24,6 +25,11 @@ CLICK_TEXT = """(() => {
   if (!el) return 'missing';
   el.click();
   return 'ok';
+})()"""
+
+HAS_TEXT = """(() => {
+  const want = %s;
+  return document.body.innerText.includes(want) ? 'ok' : 'missing';
 })()"""
 
 FIND_TEXT = """(() => {
@@ -117,11 +123,15 @@ class NoteOutlet(Outlet):
             self._write_body(session, step.target or BODY, body)
             return None
         if step.kind in ("save", "to_publish", "publish"):
-            self._click_text(session, step.target or "")
+            # note.com renders each publish-stage button asynchronously.
+            self._click_text(
+                session,
+                step.target or "",
+                attempts=20 if step.kind in ("to_publish", "publish") else 1,
+            )
             return None
         if step.kind == "verify":
-            if not self._appears(session, step.target or UPDATED, 45):
-                raise AgentError("human_required", "note_publish_not_confirmed")
+            self._confirm_publish(session)
             return None
         raise AgentError("policy", f"unknown_step:{step.kind}")
 
@@ -165,13 +175,17 @@ class NoteOutlet(Outlet):
             session.type_paragraphs(selector, body, click_first=True)
 
     @staticmethod
-    def _click_text(session: BrowserSession, text: str) -> None:
-        try:
-            result = str(session.evaluate(CLICK_TEXT % json.dumps(text)) or "")
-        except Exception as exc:  # noqa: BLE001 - report the control, not the JS stack
-            raise AgentError("human_required", f"note_button_missing:{text}") from exc
-        if result != "ok":
-            raise AgentError("human_required", f"note_button_missing:{text}")
+    def _click_text(session: BrowserSession, text: str, *, attempts: int = 1) -> None:
+        for attempt in range(max(attempts, 1)):
+            try:
+                result = str(session.evaluate(CLICK_TEXT % json.dumps(text)) or "")
+            except Exception:  # noqa: BLE001 - report the control, not the JS stack
+                result = ""
+            if result == "ok":
+                return
+            if attempt + 1 < attempts:
+                session.sleep(0.5)
+        raise AgentError("human_required", f"note_button_missing:{text}")
 
     @staticmethod
     def _appears(session: BrowserSession, text: str, seconds: int) -> bool:
@@ -183,6 +197,19 @@ class NoteOutlet(Outlet):
                 pass
             session.sleep(1)
         return False
+
+    def _confirm_publish(self, session: BrowserSession) -> None:
+        """The editor now reports success with a toast, not the old Update button."""
+        for _ in range(45):
+            for text in (UPDATED, PUBLISHED):
+                for script in (FIND_TEXT % json.dumps(text), HAS_TEXT % json.dumps(text)):
+                    try:
+                        if str(session.evaluate(script) or "") == "ok":
+                            return
+                    except Exception:  # noqa: BLE001 - poll again until the deadline
+                        pass
+            session.sleep(1)
+        raise AgentError("human_required", "note_publish_not_confirmed")
 
     def _check_domain(self) -> None:
         check_domain("https://note.com/", self.settings)

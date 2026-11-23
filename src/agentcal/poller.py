@@ -20,6 +20,9 @@ from .projector import NOTICE_MARKER
 
 log = logging.getLogger(__name__)
 
+# Campaign planning fields a signed calendar envelope may carry into the command.
+CAMPAIGN_EVENT_KEYS = ("campaign", "product_id", "beat", "horizon_days", "mode", "max_items", "window_days")
+
 
 @dataclass
 class PollStats:
@@ -160,6 +163,9 @@ class CalendarPoller:
         }
         if isinstance(language, str) and language.strip():
             parsed["language"] = language.strip()
+        for key in CAMPAIGN_EVENT_KEYS:
+            if key in envelope and envelope[key] not in (None, ""):
+                parsed[key] = envelope[key]
         with tx(self.conn):
             cur = self.conn.execute(
                 """INSERT OR IGNORE INTO commands(

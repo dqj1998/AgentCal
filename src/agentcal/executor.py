@@ -7,6 +7,7 @@ import logging
 import re
 import sqlite3
 import uuid
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -162,6 +163,7 @@ class Executor:
                 "max_actions_per_min_per_domain": self.cfg.policy.max_actions_per_min_per_domain,
                 "artifacts_dir": str(self.artifacts_dir),
                 "db_path": self.cfg.core.db_path,
+                "campaign": asdict(self.cfg.campaign),
                 "browser": {
                     "mode": self.cfg.browser.mode,
                     "cdp_endpoint": self.cfg.browser.cdp_endpoint,

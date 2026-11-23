@@ -123,6 +123,7 @@ class TelegramChannel:
         self.fsm = fsm
         self.clock = clock
         self.router = router
+        self.campaign = None  # set by CLI when campaign planning is enabled
         self.voice = None  # set by CLI when whisper.cpp is configured
         self.offset = self._load_offset()
 
@@ -179,15 +180,20 @@ class TelegramChannel:
         command = command.split("@", 1)[0].lower()
         actor = str(user.get("id"))
         if command == "/start" or command == "/help":
-            self._reply(message, "AgentCal\n/task <文本>\n/status\n/approve <id>\n/deny <id>\n/retry <id>\n/cancel <id>\n/published <id>")
+            self._reply(message, "AgentCal\n/task <文本>\n/status\n/approve <id>\n/deny <id>\n/retry <id>\n/cancel <id>\n/published <id>\n/campaign [list|show|pause|resume]")
         elif command == "/status":
             self._reply(message, self._status_text())
         elif command == "/task":
             self._create_task(message, argument.strip())
         elif command in ("/approve", "/deny"):
-            task_id = argument.strip()
-            ok = self.fsm.resolve_approval(task_id, command[1:], actor)
+            target = argument.strip()
+            if target.startswith("req_"):
+                self._reply(message, self._decide_campaign(target, command[1:], actor))
+                return
+            ok = self.fsm.resolve_approval(target, command[1:], actor)
             self._reply(message, "已处理" if ok else "没有待审批记录")
+        elif command == "/campaign":
+            self._reply(message, self._campaign_text(argument.strip()))
         elif command == "/retry":
             task_id = argument.strip()
             ok = self.fsm.retry(task_id, actor)
@@ -223,7 +229,10 @@ class TelegramChannel:
         parts = (callback.get("data") or "").split(":")
         if len(parts) != 3:
             return
-        _card, short, action = parts
+        card, short, action = parts
+        if card == "c":
+            self._on_campaign_callback(chat, short, action, user)
+            return
         row = self.conn.execute("SELECT task_id FROM tg_callbacks WHERE short_id=?", (short,)).fetchone()
         if row is None:
             self._send(chat.get("id"), "回调已过期")
@@ -241,6 +250,40 @@ class TelegramChannel:
             self._send(chat.get("id"), "已重排" if ok else "不可重试")
         elif action == "t":
             self._send(chat.get("id"), self._status_text())
+
+    def _on_campaign_callback(self, chat: dict, short: str, action: str, user: dict) -> None:
+        if self.campaign is None:
+            self._send(chat.get("id"), "campaign 未启用")
+            return
+        row = self.conn.execute(
+            "SELECT request_id FROM tg_campaign_callbacks WHERE short_id=?", (short,)
+        ).fetchone()
+        if row is None:
+            self._send(chat.get("id"), "回调已过期")
+            return
+        decision = "approve" if action == "a" else "reject"
+        self._send(chat.get("id"), self._decide_campaign(row["request_id"], decision, str(user.get("id"))))
+
+    def _decide_campaign(self, request_id: str, decision: str, actor: str) -> str:
+        if self.campaign is None:
+            return "campaign 未启用"
+        ok = self.campaign.decide_request(request_id, decision, f"tg:{actor}")
+        if not ok:
+            return "没有待审批的营销请求"
+        return "已批准，等待 dispatch" if decision == "approve" else "已拒绝"
+
+    def _campaign_text(self, argument: str) -> str:
+        if self.campaign is None:
+            return "campaign 未启用"
+        verb, _, rest = argument.partition(" ")
+        verb = verb.strip().lower()
+        if verb in ("pause", "resume"):
+            campaign_id = rest.strip()
+            if not campaign_id:
+                return "用法：/campaign pause <campaign_id>"
+            ok = self.campaign.set_status(campaign_id, "paused" if verb == "pause" else "active", "tg")
+            return "已暂停" if ok and verb == "pause" else ("已恢复" if ok else "未找到该 campaign")
+        return "\n".join(self.campaign.summary_lines())
 
     # ------------------------------------------------------------------ outbound
     def _create_task(self, message: dict, text: str) -> None:

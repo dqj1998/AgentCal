@@ -1,0 +1,46 @@
+version = 1
+
+[[channel]]
+name = "store_listing"
+stage = "launch"
+automation = "assist"
+cadence = "monthly"
+notes = "Update the Chrome Web Store listing and screenshots."
+
+[[channel]]
+name = "directory_submissions"
+stage = "launch"
+automation = "assist"
+cadence = "weekly"
+notes = "Submit to free directories and launch sites."
+
+[[channel]]
+name = "long_form"
+stage = "content"
+automation = "auto"
+outlet = "medium"
+cadence = "weekly"
+notes = "Publish a technical or use-case article."
+
+[[channel]]
+name = "syndication"
+stage = "content"
+automation = "auto"
+outlet = "telegraph"
+cadence = "weekly"
+notes = "Syndicate the long-form article to a low-risk outlet."
+
+[[channel]]
+name = "social"
+stage = "social"
+automation = "auto"
+outlets = ["x", "linkedin"]
+cadence = "weekly"
+notes = "Post a short thread or product update."
+
+[[channel]]
+name = "community"
+stage = "social"
+automation = "assist"
+cadence = "weekly"
+notes = "Answer relevant community questions without spamming."

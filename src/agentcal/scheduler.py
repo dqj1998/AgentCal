@@ -12,10 +12,32 @@ from .fsm import Fsm, new_id
 
 log = logging.getLogger(__name__)
 
-# Only the inputs matter: a moved due time or a description edit is not new content.
+# Only the inputs matter: a moved due time is not new content either, but it does
+# move the schedule of still-pending tasks (see _reschedule_moved).
 CONTENT_FIELDS = ("title", "agent", "outlets", "attachments", "prompt", "language")
 # Re-running any of these would duplicate work or fight a pending human decision.
 SKIP_DUPLICATE_STATES = ("pending", "claimed", "running", "success", "blocked_human")
+# Campaign publishing fields passed through to the publishing agent's intent.
+CAMPAIGN_INTENT_KEYS = (
+    "canonical_url",
+    "canonical_from",
+    "source_refs",
+    "local_media",
+    "source_as_copy",
+    "campaign_request_id",
+    "campaign_id",
+    "product_id",
+)
+# Planning fields the campaign agent reads from intent; the publishing agent never sees them.
+CAMPAIGN_PLAN_INTENT_KEYS = (
+    "campaign",
+    "product_id",
+    "beat",
+    "horizon_days",
+    "mode",
+    "max_items",
+    "window_days",
+)
 
 
 def _content_key(parsed: dict) -> str:
@@ -56,6 +78,14 @@ class Scheduler:
                             row["idem_key"],
                             sorted(str(item) for item in skip),
                         )
+                        moved = self._reschedule_moved(skip, parsed.get("due_at"))
+                        if moved:
+                            log.info(
+                                "reschedule %s: moved %d pending task(s) to %s",
+                                row["idem_key"],
+                                moved,
+                                due_at,
+                            )
                     for outlet in outlets:
                         if outlet in skip:
                             continue
@@ -68,6 +98,16 @@ class Scheduler:
                             "event_id": parsed.get("event_id"),
                             "outlet": outlet,
                         }
+                        # Campaign whitelist: only these keys cross the command -> task boundary;
+                        # the publishing agent reads them from intent, never from plan.json.
+                        passthrough = (
+                            CAMPAIGN_PLAN_INTENT_KEYS
+                            if parsed.get("agent") == "campaign"
+                            else CAMPAIGN_INTENT_KEYS
+                        )
+                        for key in passthrough:
+                            if key in parsed and parsed[key] not in (None, "", [], False):
+                                intent[key] = parsed[key]
                         cur = self.conn.execute(
                             """INSERT OR IGNORE INTO tasks(
                                  id, idem_key, source, actor_id, title, intent_enc, agent, confidence,
@@ -99,11 +139,15 @@ class Scheduler:
 
     def _already_materialised(
         self, row: sqlite3.Row, parsed: dict, outlets: list[str | None]
-    ) -> set[str | None]:
-        """Outlets whose task from an identical previous revision must not be re-created."""
+    ) -> dict[str | None, str]:
+        """Outlets -> task id from an identical previous revision not to be re-created.
+
+        The id is kept so a later, time-only revision can move the pending task
+        instead of silently leaving it on the old calendar time.
+        """
         event_id = str(parsed.get("event_id") or "")
         if row["source"] != "calendar" or not event_id:
-            return set()
+            return {}
         key = _content_key(parsed)
         previous = self.conn.execute(
             "SELECT idem_key, parsed_json FROM commands "
@@ -111,7 +155,7 @@ class Scheduler:
             "ORDER BY received_at DESC LIMIT 20",
             (event_id, row["idem_key"]),
         ).fetchall()
-        skip: set[str | None] = set()
+        skip: dict[str | None, str] = {}
         for prev in previous:
             try:
                 prev_parsed = json.loads(prev["parsed_json"] or "{}")
@@ -120,13 +164,25 @@ class Scheduler:
             if _content_key(prev_parsed) != key:
                 continue
             for outlet in outlets:
+                if outlet in skip:
+                    continue
                 idem = prev["idem_key"] + (f":{outlet}" if outlet else "")
                 existing = self.conn.execute(
-                    "SELECT state FROM tasks WHERE idem_key=?", (idem,)
+                    "SELECT id, state FROM tasks WHERE idem_key=?", (idem,)
                 ).fetchone()
                 if existing is not None and existing["state"] in SKIP_DUPLICATE_STATES:
-                    skip.add(outlet)
+                    skip[outlet] = existing["id"]
         return skip
+
+    def _reschedule_moved(self, skip: dict[str | None, str], due_at: str | None) -> int:
+        """Follow a moved calendar time on tasks that have not started yet."""
+        if not due_at:
+            return 0
+        moved = 0
+        for task_id in skip.values():
+            if self.fsm.reschedule(task_id, due_at):
+                moved += 1
+        return moved
 
     def _outlets(self, agent: str | None, configured) -> list[str | None]:
         if agent != "marketing":

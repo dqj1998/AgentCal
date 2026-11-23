@@ -70,6 +70,23 @@ class LlmConfig:
 
 
 @dataclass(frozen=True)
+class CampaignConfig:
+    products_dir: str = "config/products"
+    playbooks_dir: str = "config/playbooks"
+    approval_mode: str = "auto_low_risk"
+    auto_outlets: tuple[str, ...] = ("telegraph", "blogger", "substack", "hashnode")
+    daily_cap: int = 2
+    weekly_cap: int = 8
+    outlet_cooldown_h: int = 12
+    planner_base_url: str = ""
+    planner_model: str = ""
+    planner_key: str = "copywrite_key"
+    planner_timeout_s: float = 120.0
+    planner_price_in_per_1k: float = 0.0
+    planner_price_out_per_1k: float = 0.0
+
+
+@dataclass(frozen=True)
 class AuthConfig:
     client_id: str = ""
     client_secret: str = ""
@@ -83,6 +100,7 @@ class AppConfig:
     browser: BrowserConfig = field(default_factory=BrowserConfig)
     llm: LlmConfig = field(default_factory=LlmConfig)
     auth: AuthConfig = field(default_factory=AuthConfig)
+    campaign: CampaignConfig = field(default_factory=CampaignConfig)
     agents: dict[str, AgentConfig] = field(default_factory=dict)
     outlets: dict[str, dict] = field(default_factory=dict)
     path: Path | None = None
@@ -106,6 +124,16 @@ def _core(raw: dict) -> CoreConfig:
     return CoreConfig(**{k: v for k, v in raw.items() if k in allowed})
 
 
+def _campaign(raw: dict) -> CampaignConfig:
+    allowed = {
+        "products_dir", "playbooks_dir", "approval_mode", "auto_outlets",
+        "daily_cap", "weekly_cap", "outlet_cooldown_h", "planner_base_url", "planner_model",
+        "planner_key", "planner_timeout_s", "planner_price_in_per_1k",
+        "planner_price_out_per_1k",
+    }
+    return CampaignConfig(**{k: v for k, v in raw.items() if k in allowed})
+
+
 def _agents(raw: dict) -> dict[str, AgentConfig]:
     out: dict[str, AgentConfig] = {}
     for name, section in (raw or {}).items():
@@ -127,6 +155,7 @@ def load(path: str | Path) -> AppConfig:
         browser=BrowserConfig(**raw.get("browser", {})),
         llm=LlmConfig(**raw.get("llm", {})),
         auth=AuthConfig(**raw.get("auth", {})),
+        campaign=_campaign(raw.get("campaign", {})),
         agents=_agents(raw.get("agents", {})),
         outlets={name: dict(section) for name, section in (raw.get("outlets") or {}).items()},
         path=p,

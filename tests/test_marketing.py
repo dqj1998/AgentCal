@@ -91,6 +91,62 @@ class MarketingTest(unittest.TestCase):
         self.assertEqual(FakeWriter.calls[0]["outlet"], "fake")
         self.assertEqual(FakeWriter.calls[0]["language"], "en")
 
+    def test_published_url_is_shared_with_sibling_outlets(self):
+        self.task["event_id"] = "evt_shared"
+        self._run()
+        links = json.loads((self.tmp / "links" / "evt_shared.json").read_text())
+        self.assertEqual(links["fake"], "https://example.test/hello copy")
+
+    def test_medium_link_is_added_to_other_outlets_copy(self):
+        self.task["event_id"] = "evt_shared"
+        self.settings["outlet"]["spec"] = {"max_chars": 200}
+        links_dir = self.tmp / "links"
+        links_dir.mkdir(parents=True, exist_ok=True)
+        (links_dir / "evt_shared.json").write_text(
+            json.dumps({"medium": "https://medium.com/p/abcdef"}), encoding="utf-8"
+        )
+        results = self._run()
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertIn("https://medium.com/p/abcdef", payload["text"])
+
+    def test_medium_link_is_a_final_thread_post(self):
+        self.task["event_id"] = "evt_shared"
+        self.settings["outlet"]["spec"] = {"thread": True, "thread_max_parts": 8, "max_chars": 200}
+        links_dir = self.tmp / "links"
+        links_dir.mkdir(parents=True, exist_ok=True)
+        (links_dir / "evt_shared.json").write_text(
+            json.dumps({"medium": "https://medium.com/p/abcdef"}), encoding="utf-8"
+        )
+        results = self._run()
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertIn("\n---\n", payload["text"])
+        self.assertTrue(payload["text"].rstrip().endswith("https://medium.com/p/abcdef"))
+
+    def test_medium_link_joins_last_post_when_thread_is_full(self):
+        self.task["event_id"] = "evt_shared"
+        self.settings["outlet"]["spec"] = {"thread": True, "thread_max_parts": 2, "max_chars": 500}
+        links_dir = self.tmp / "links"
+        links_dir.mkdir(parents=True, exist_ok=True)
+        (links_dir / "evt_shared.json").write_text(
+            json.dumps({"medium": "https://medium.com/p/abcdef"}), encoding="utf-8"
+        )
+
+        class ThreadWriter(FakeWriter):
+            def write(self, **kwargs):
+                FakeWriter.calls.append(kwargs)
+                return {
+                    "text": "Part one\n\n---\n\nPart two",
+                    "model": "m",
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                }
+
+        marketing.Copywriter = ThreadWriter
+        results = self._run()
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertEqual(payload["text"].count("\n---\n"), 1)
+        self.assertTrue(payload["text"].rstrip().endswith("https://medium.com/p/abcdef"))
+
     def test_note_defaults_to_japanese(self):
         self.outlet = NoteOutlet()
         results = self._run()
@@ -146,6 +202,50 @@ class MarketingTest(unittest.TestCase):
         self.assertEqual(payload["text"], source)
         self.assertEqual(payload["model"], "source")
         self.assertEqual(FakeWriter.calls, [])
+
+    def test_long_verbatim_source_falls_back_to_writer_for_short_outlet(self):
+        source = "# T\n\n## S\n\n" + "x" * 100
+        self.task["prompt"] = "发布附件内容"
+        self.task["source_text"] = "## a.md\n" + source
+        self.task["source_text_verbatim"] = source
+        results = self._run()
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertEqual(payload["text"], "hello copy")
+        self.assertEqual(payload["model"], "fake-model")
+        self.assertEqual(len(FakeWriter.calls), 1)
+        self.assertEqual(FakeWriter.calls[0]["source"], "## a.md\n" + source)
+
+    def test_note_always_rewrites_in_japanese_without_config_flag(self):
+        self.outlet = NoteOutlet()
+        self.task["prompt"] = "发布附件内容"
+        self.task["source_text_verbatim"] = "# T\n\n## S"
+        results = self._run()
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertEqual(payload["text"], "hello copy")
+        self.assertEqual(payload["language"], "ja")
+        self.assertEqual(len(FakeWriter.calls), 1)
+
+    def test_outlet_source_flag_false_forces_writer_despite_prompt(self):
+        source = "# T\n\n## S"
+        self.settings["outlet"] = {"name": "fake"}
+        self.settings["outlets"] = {"fake": {"source_as_copy": False, "language": "ja"}}
+        self.task["prompt"] = "发布附件内容"
+        self.task["source_text_verbatim"] = source
+        results = self._run()
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertEqual(payload["text"], "hello copy")
+        self.assertEqual(payload["language"], "ja")
+        self.assertEqual(len(FakeWriter.calls), 1)
+
+    def test_long_verbatim_source_with_explicit_flag_still_blocks(self):
+        source = "# T\n\n## S\n\n" + "x" * 100
+        self.task["prompt"] = "发布附件内容"
+        self.task["source_text_verbatim"] = source
+        self.task["intent"]["source_as_copy"] = True
+        with self.assertRaises(AgentError) as ctx:
+            self._run()
+        self.assertEqual(ctx.exception.error_class, "policy")
+        self.assertIn("text_too_long:", str(ctx.exception))
 
     def test_rewrite_intent_keeps_the_writer_path(self):
         source = "# T\n\n## S"

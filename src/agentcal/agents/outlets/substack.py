@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from ...browser.driver import BrowserSession
 from ...runner.protocol import AgentError, Step
@@ -127,7 +128,7 @@ class SubstackOutlet(Outlet):
             self._clear_title(session, step.target or TITLE)
             return None
         if step.kind == "title":
-            session.fill(step.target or TITLE, title)
+            self._set_title(session, step.target or TITLE, title)
             return None
         if step.kind == "subtitle":
             session.fill(step.target or SUBTITLE, self.subtitle)
@@ -135,8 +136,18 @@ class SubstackOutlet(Outlet):
         if step.kind == "body":
             self._write_body(session, step.target or BODY, body)
             return None
-        if step.kind in ("continue", "send", "no_buttons"):
+        if step.kind == "continue":
+            # Pasting the body re-renders the React editor and can reset the title;
+            # check it again before opening the publish dialog.
+            if self._value(session, TITLE).strip() != title.strip():
+                self._set_title(session, TITLE, title)
+            session.sleep(1.0)  # let the React title state settle after the body paste
             self._click_text(session, step.target or "")
+            return None
+        if step.kind in ("send", "no_buttons"):
+            # Both publish dialogs are rendered asynchronously; retry briefly
+            # instead of failing the moment the button is not there yet.
+            self._click_text(session, step.target or "", attempts=20)
             return None
         if step.kind == "verify":
             return self._await_publication(session)
@@ -178,14 +189,26 @@ class SubstackOutlet(Outlet):
         if result != "ok":
             session.type_paragraphs(selector, body, click_first=True)
 
+    def _set_title(self, session: BrowserSession, selector: str, title: str) -> None:
+        session.fill(selector, title)
+        if self._value(session, selector).strip() != title.strip():
+            # A React editor can swallow one insert_text; one explicit retry.
+            session.fill(selector, title)
+        if self._value(session, selector).strip() != title.strip():
+            raise AgentError("human_required", "substack_title_missing")
+
     @staticmethod
-    def _click_text(session: BrowserSession, text: str) -> None:
-        try:
-            result = str(session.evaluate(CLICK_TEXT % json.dumps(text)) or "")
-        except Exception as exc:  # noqa: BLE001 - report the control, not the JS stack
-            raise AgentError("human_required", f"substack_button_missing:{text}") from exc
-        if result != "ok":
-            raise AgentError("human_required", f"substack_button_missing:{text}")
+    def _click_text(session: BrowserSession, text: str, *, attempts: int = 1) -> None:
+        for attempt in range(max(attempts, 1)):
+            try:
+                result = str(session.evaluate(CLICK_TEXT % json.dumps(text)) or "")
+            except Exception:  # noqa: BLE001 - report the control, not the JS stack
+                result = ""
+            if result == "ok":
+                return
+            if attempt + 1 < attempts:
+                session.sleep(0.5)
+        raise AgentError("human_required", f"substack_button_missing:{text}")
 
     @staticmethod
     def _await_publication(session: BrowserSession) -> str:
@@ -197,6 +220,18 @@ class SubstackOutlet(Outlet):
                 url = ""
             if "/p/" in url and "/publish/" not in url:
                 return url
+            if "/publish/posts/detail/" in url:
+                # Newer Substack lands on a share-center page; the public link
+                # is in the page HTML and the headline confirms publication.
+                try:
+                    html = str(session.evaluate("document.documentElement.outerHTML") or "")
+                    text = str(session.evaluate("document.body.innerText") or "")
+                except Exception:  # noqa: BLE001 - keep polling
+                    html = text = ""
+                if "Published at" in text:
+                    match = re.search(r"https?://[^\s\"']+/p/[^\s\"']+", html)
+                    if match:
+                        return match.group(0).split("?")[0].replace("&amp;", "&")
             session.sleep(1)
         raise AgentError("human_required", f"substack_publish_not_confirmed@{url or '-'}")
 

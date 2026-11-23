@@ -17,6 +17,7 @@ from .agents import REGISTRY
 from .attachments import AttachmentFetcher
 from .auth import KeychainTokenStore, OAuthClient, OAuthConfig, TokenProvider, login
 from .calendar_client import HttpCalendarTransport
+from .campaign import CampaignService
 from .clock import iso, utcnow
 from .config import load
 from .db import connect, migrate
@@ -85,8 +86,11 @@ def _runtime(args, *, offline: bool = False, local: bool = False):
             Path(cfg.core.artifacts_dir) / "voice",
         )
     notifier = TelegramNotifier(conn, tg_client, cfg, clock)
+    campaign = CampaignService(conn, cfg, clock)
+    if channel is not None:
+        channel.campaign = campaign
     supervisor = Supervisor(
-        conn, cfg, fsm, scheduler, executor, projector, poller, notifier, clock
+        conn, cfg, fsm, scheduler, executor, projector, poller, notifier, clock, campaign=campaign
     )
     return cfg, conn, fsm, supervisor, channel, tg_client
 
@@ -218,6 +222,38 @@ def cmd_tick(args) -> int:
     _maybe_cost_alert(conn, cfg, tg_client)
     print(json.dumps(report.__dict__, ensure_ascii=False, default=str))
     return 0
+
+
+def cmd_campaign(args) -> int:
+    cfg, conn, _fsm, _supervisor, _channel, _tg = _runtime(args, offline=True, local=True)
+    service = CampaignService(conn, cfg, utcnow)
+    verb = args.campaign_command
+    if verb == "list":
+        rows = service.list_requests(state=args.state, product_id=args.product, limit=args.limit)
+        for row in rows:
+            print(f"{row['id']} | {row['state']} | {row['outlet']} | {row['due_at']} | {row['title'][:60]}")
+        return 0
+    if verb == "show":
+        row = conn.execute("SELECT * FROM publish_requests WHERE id=?", (args.request_id,)).fetchone()
+        if row is None:
+            print("not found", file=sys.stderr)
+            return 1
+        print(json.dumps(dict(row), ensure_ascii=False, indent=2, default=str))
+        return 0
+    if verb in ("approve", "reject"):
+        ok = service.decide_request(args.request_id, verb, args.actor)
+        print("ok" if ok else "no pending request")
+        return 0 if ok else 1
+    if verb == "defer":
+        ok = service.defer_request(args.request_id, args.days, args.actor)
+        print("ok" if ok else "no pending request")
+        return 0 if ok else 1
+    if verb in ("pause", "resume"):
+        ok = service.set_status(args.campaign_id, "paused" if verb == "pause" else "active", args.actor)
+        print("ok" if ok else "campaign not found")
+        return 0 if ok else 1
+    print("unknown campaign command", file=sys.stderr)
+    return 2
 
 
 def cmd_serve(args) -> int:
@@ -474,6 +510,38 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("task_id")
     p.add_argument("--offline", action="store_true")
     p.set_defaults(func=cmd_project)
+
+    p = sub.add_parser("campaign", help="inspect and decide campaign publish requests")
+    campaign_sub = p.add_subparsers(dest="campaign_command", required=True)
+    q = campaign_sub.add_parser("list")
+    q.add_argument("--state", default=None)
+    q.add_argument("--product", default=None)
+    q.add_argument("--limit", type=int, default=20)
+    q.set_defaults(func=cmd_campaign)
+    q = campaign_sub.add_parser("show")
+    q.add_argument("request_id")
+    q.set_defaults(func=cmd_campaign)
+    q = campaign_sub.add_parser("approve")
+    q.add_argument("request_id")
+    q.add_argument("--actor", default="cli")
+    q.set_defaults(func=cmd_campaign)
+    q = campaign_sub.add_parser("reject")
+    q.add_argument("request_id")
+    q.add_argument("--actor", default="cli")
+    q.set_defaults(func=cmd_campaign)
+    q = campaign_sub.add_parser("defer")
+    q.add_argument("request_id")
+    q.add_argument("--days", type=int, default=1)
+    q.add_argument("--actor", default="cli")
+    q.set_defaults(func=cmd_campaign)
+    q = campaign_sub.add_parser("pause")
+    q.add_argument("campaign_id")
+    q.add_argument("--actor", default="cli")
+    q.set_defaults(func=cmd_campaign)
+    q = campaign_sub.add_parser("resume")
+    q.add_argument("campaign_id")
+    q.add_argument("--actor", default="cli")
+    q.set_defaults(func=cmd_campaign)
     return parser
 
 

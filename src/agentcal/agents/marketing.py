@@ -17,6 +17,20 @@ def safe_name(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", value or "")[:100]
 
 
+def _event_id(task: dict) -> str:
+    return str((task.get("intent") or {}).get("event_id") or task.get("event_id") or "")
+
+
+def _links_path(settings: dict, task: dict) -> Path:
+    """One shared link file per calendar event, read by every sibling outlet."""
+    root = Path(settings.get("artifacts_dir") or "artifacts") / "links"
+    return root / f"{safe_name(_event_id(task)) or 'none'}.json"
+
+
+# Outlets that must always rewrite the source rather than publish it verbatim.
+# note.com is a Japanese publication, so "publish the attached MD" never applies.
+REWRITE_OUTLETS = frozenset({"note"})
+
 FILE_REFERENCE = re.compile(r"(附件|文件|md|markdown|attached|attachment)", re.I)
 REWRITE_INTENT = re.compile(
     r"(扩展|扩写|改写|重写|生成|撰写|创作|润色|优化|缩短|精简|总结|摘要|翻译|改编|延长|"
@@ -62,7 +76,9 @@ class MarketingAgent(Agent):
             "images": task.get("images") or [],
             "media": media,
         }
-        return outlet.perform(step, merged)
+        result = outlet.perform(step, merged)
+        self._remember_link(task, settings, outlet.name, result)
+        return result
 
     def _outlet_name(self, task: dict) -> str:
         configured = (self.settings.get("outlet") or {}).get("name")
@@ -85,6 +101,62 @@ class MarketingAgent(Agent):
         self._outlet = build_outlet(name, self._outlet_spec(name), settings)
         return self._outlet
 
+    @staticmethod
+    def _read_links(settings: dict, task: dict) -> dict:
+        try:
+            data = json.loads(_links_path(settings, task).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _remember_link(self, task: dict, settings: dict, outlet_name: str, result) -> None:
+        """A published URL is shared with sibling tasks through the event's link file."""
+        if not isinstance(result, str) or not result.startswith(("http://", "https://")):
+            return
+        if not _event_id(task):
+            return
+        links = self._read_links(settings, task)
+        if links.get(outlet_name) == result:
+            return
+        links[outlet_name] = result
+        path = _links_path(settings, task)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(links, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    def _with_published_link(
+        self, task: dict, settings: dict, outlet, spec: dict, text: str, limit: int
+    ) -> str:
+        """Add the Medium link when it is already available; skip if it would not fit."""
+        url = str(self._read_links(settings, task).get("medium") or "").strip()
+        if not url or outlet.name == "medium" or not url.startswith(("http://", "https://")):
+            return text
+        note = f"Read the full story: {url}"
+        outlet_spec = getattr(outlet, "spec", None) or spec or {}
+        is_thread = bool(outlet_spec.get("thread") or getattr(outlet, "thread_max_parts", None))
+        if is_thread:
+            parts = re.split(r"(?m)^[ \t]*---[ \t]*$", text)
+            max_parts = int(
+                outlet_spec.get("thread_max_parts")
+                or getattr(outlet, "thread_max_parts", 0)
+                or 8
+            )
+            # A full thread cannot take a ninth post; put the link in the last one.
+            if len(parts) < max_parts:
+                candidate = text.rstrip() + "\n\n---\n\n" + note
+            else:
+                candidate = text.rstrip() + " " + note
+                if outlet.measure(candidate) > limit:
+                    # No room to extend the final post: replace it with the link
+                    # post so the thread stays within both caps and still links.
+                    candidate = "\n\n---\n\n".join(
+                        [part.strip() for part in parts[:-1]] + [note]
+                    )
+        else:
+            candidate = text.rstrip() + "\n\n" + note
+        return candidate if outlet.measure(candidate) <= limit else text
+
     def _copy_path(self, task: dict, outlet_name: str, settings: dict) -> Path:
         root = Path(settings.get("artifacts_dir") or "artifacts") / "copy"
         return root / f"{safe_name(str(task.get('id') or 'task'))}-{safe_name(outlet_name)}.json"
@@ -106,12 +178,24 @@ class MarketingAgent(Agent):
         if FILE_REFERENCE.search(prompt) and not verbatim and not source:
             raise AgentError("human_required", "no_source_text")
         explicit_flag = _source_copy_flag(intent.get("source_as_copy", task.get("source_as_copy")))
+        if explicit_flag is None and ("source_as_copy" in spec or outlet.name in REWRITE_OUTLETS):
+            # A per-outlet setting wins over the prompt heuristic: note.com, for
+            # example, always publishes a Japanese rewrite rather than the raw MD.
+            explicit_flag = _source_copy_flag(spec.get("source_as_copy", False))
         if explicit_flag is not None:
             source_requested = explicit_flag
         else:
             source_requested = contract.source_as_copy or (
                 bool(verbatim) and REWRITE_INTENT.search(prompt) is None
             )
+            if source_requested and not contract.source_as_copy:
+                # "Publish the attached MD" is implied for a long-form original, not
+                # for every outlet. A short-form target (X/Bluesky thread, LinkedIn)
+                # cannot hold the raw document, so let the writer adapt it instead of
+                # failing at the length gate. An explicit source_as_copy stays strict.
+                candidate = verbatim or source.strip()
+                if not candidate or outlet.measure(candidate) > limit:
+                    source_requested = False
         if source_requested:
             text = verbatim or source.strip()
             if not text:
@@ -135,6 +219,7 @@ class MarketingAgent(Agent):
             raise AgentError("policy", "empty_text")
         if contract.require_structure and not markdown_has_heading(text):
             raise AgentError("policy", "missing_structure")
+        text = self._with_published_link(task, settings, outlet, spec, text, limit)
         size = outlet.measure(text)
         if size > limit:
             raise AgentError("policy", f"text_too_long:{size}>{limit}")

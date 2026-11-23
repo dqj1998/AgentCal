@@ -20,6 +20,7 @@ from .base import (
 )
 
 MEDIUM_DRAFT = re.compile(r"/p/([0-9a-f]+)/(?:edit|submission)")
+MEDIUM_POST = re.compile(r"/p/([0-9a-f]+)")
 _HEADING_TAG = re.compile(r"<h[1-6]>")
 _HEADING_TAGS = ("h2", "h3", "h4")
 _PUBLISH_BLOCKED = re.compile(r"(?i)maximum number of stories|try to publish or schedule again")
@@ -354,7 +355,7 @@ class DeclarativeOutlet(Outlet):
             return None
         if step.kind == "verify_published":
             self._verify_published(session)
-            return None
+            return self._published_url(session)
         raise AgentError("policy", f"unknown_step:{step.kind}")
 
     def _verify_published(self, session: BrowserSession) -> None:
@@ -576,6 +577,22 @@ class DeclarativeOutlet(Outlet):
         try:
             return str(evaluate("location.href") or "")
         except Exception:  # noqa: BLE001 - an unreadable URL only disables draft reuse
+            return ""
+
+    def _published_url(self, session: BrowserSession) -> str:
+        """Canonical link of a published Medium story, from the live page or saved draft."""
+        for source in (self._location(session), self._draft_path_text()):
+            match = MEDIUM_POST.search(source or "")
+            if match:
+                return f"https://medium.com/p/{match.group(1)}"
+        return ""
+
+    def _draft_path_text(self) -> str:
+        if self._draft_path is None:
+            return ""
+        try:
+            return self._draft_path.read_text(encoding="utf-8").strip()
+        except OSError:
             return ""
 
     def _media(self, ctx: dict) -> list[dict]:

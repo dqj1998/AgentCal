@@ -171,6 +171,19 @@ class BlueskyOutletTest(unittest.TestCase):
         self.assertEqual(ctx.exception.error_class, "human_required")
         self.assertIn("bluesky_media_too_large", str(ctx.exception))
 
+    def test_oversized_image_is_shrunk_before_attach(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        Image.new("RGB", (1200, 800), (200, 30, 40)).save(self.cover, "PNG")
+        self.assertGreater(self.cover.stat().st_size, 1000)
+        self._run(self._outlet({"max_media_bytes": 1000}), "hook")
+        chooser = next(call for call in self.session.calls if call[0] == "chooser")
+        shrunk = Path(chooser[2][0])
+        self.assertTrue(shrunk.exists())
+        self.assertLessEqual(shrunk.stat().st_size, 1000)
+
     def test_stuck_file_chooser_blocks_with_a_clean_tab_hint(self):
         self.session.chooser_fail = True
         with self.assertRaises(AgentError) as ctx:
