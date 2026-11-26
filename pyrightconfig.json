@@ -1,0 +1,18 @@
+{
+  "include": [
+    "src",
+    "tests"
+  ],
+  "exclude": [
+    "**/__pycache__",
+    "artifacts",
+    "profiles"
+  ],
+  "typeCheckingMode": "basic",
+  "pythonVersion": "3.12",
+  "pythonPlatform": "Darwin",
+  "extraPaths": [
+    "src"
+  ],
+  "reportMissingTypeArgument": "none"
+}

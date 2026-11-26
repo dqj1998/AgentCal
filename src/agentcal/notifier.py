@@ -82,6 +82,41 @@ class TelegramNotifier:
                 (short_id(request_id), request_id, iso(self.clock())),
             )
 
+    def forms_summary(self, rows) -> list[str]:
+        """One card of contact-form proposals; the human still submits each one."""
+        if self.client is None or not rows:
+            return []
+        chat = next(iter(self.cfg.policy.allowed_chats), None)
+        if chat is None or not self.limiter.ok(chat):
+            return []
+        batch = list(rows)[:8]
+        lines = ["\U0001f4ee 表单提案：以下需你最终审核（Agent 不会自动提交）"]
+        keyboard = []
+        for row in batch:
+            copy = str(row.get("copy_text") or "").replace("\n", " ")[:160]
+            lines.append(f"- {row['domain']} | {row['id']}\n  {copy}")
+            self._register_form_callback(row["id"])
+            keyboard.append(
+                [
+                    {"text": "批准", "callback_data": callback_data("f", row["id"], "a")},
+                    {"text": "跳过", "callback_data": callback_data("f", row["id"], "s")},
+                    {"text": "已提交", "callback_data": callback_data("f", row["id"], "d")},
+                ]
+            )
+        try:
+            self.client.send_message(chat, "\n".join(lines), keyboard={"inline_keyboard": keyboard})
+        except TelegramError as exc:
+            log.warning("forms summary failed: %s", exc)
+            return []
+        return [row["id"] for row in batch]
+
+    def _register_form_callback(self, submission_id: str) -> None:
+        with tx(self.conn):
+            self.conn.execute(
+                "INSERT OR REPLACE INTO tg_form_callbacks(short_id, submission_id, created_at) VALUES(?,?,?)",
+                (short_id(submission_id), submission_id, iso(self.clock())),
+            )
+
     def flush(self, limit: int = 10) -> int:
         if self.client is None:
             with tx(self.conn):

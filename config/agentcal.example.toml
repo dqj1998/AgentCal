@@ -8,7 +8,8 @@ db_path = "agentcal.db"
 artifacts_dir = "artifacts"
 poll_interval_s = 60
 missed_policy = "run_late"
-# A modified event whose start is still in the past never re-runs once ingested.
+# A content edit of an already-ingested past event never re-runs. A time-only
+# edit is still ingested so a pending task follows the new calendar time.
 skip_past_reruns = true
 grace_s = 600
 lease_ttl_s = 90
@@ -52,15 +53,33 @@ copywrite_timeout_s = 180.0
 # Per-1k-token prices feed llm_calls.cost_usd and the daily alert.
 copywrite_price_in_per_1k = 0.0
 copywrite_price_out_per_1k = 0.0
+# Cover art for briefs that ask for it (e.g. "generate an 8-minute Medium article
+# and a cover"). Empty image_model disables generation. By default the copywrite
+# endpoint and key are reused; set image_base_url only if they differ.
+# image_base_url = "https://openrouter.ai/api/v1"
+image_model = "google/gemini-2.5-flash-image"
+image_key_name = "copywrite_key"
+image_timeout_s = 180.0
+image_size = "1024x1024"
 
 [agents.security-scan]
 domains = ["127.0.0.1", "intranet.example"]
+
+# Role agent: discovers public contact forms on allow-listed domains and prepares a
+# review packet. It never posts a form; a human submits and records it with
+# `agentcal forms submitted <id>`. The same copy is never proposed to the same site twice.
+[agents.form-outreach]
+domains = ["example.com"]
 
 # Role agent: generates outlet-specific copy, then publishes through one outlet.
 # outlets = default fan-out when a task does not name them; omit to require explicit ones.
 # Attachments on the calendar event are downloaded via Drive; OAuth needs drive.readonly.
 [agents.marketing]
-outlets = ["x", "bluesky", "linkedin", "medium", "telegraph", "devto", "note", "substack"]
+# Medium publishes first so every later outlet can include its link; siblings
+# wait until the link lands in artifacts/links/<event>.json (bounded by primary_wait_s).
+primary_outlet = "medium"
+primary_wait_s = 600
+outlets = ["medium", "x", "bluesky", "linkedin", "telegraph", "devto", "note", "substack"]
 
 [outlets.x]
 domains = ["x.com"]
@@ -129,6 +148,33 @@ compose_url = "https://dqj11.substack.com/publish/post"
 
 # [outlets.hashnode]
 # publication_id = "..."             # provider requires a Pro plan since 2026-05-13
+
+# Contact-form discovery bounds. Submission is always manual, by design.
+[forms]
+max_items_per_run = 5       # proposals per run (hard cap 20)
+cooldown_days = 90          # one proposal per domain per window
+max_pages_per_site = 3      # homepage + /contact + /contact-us
+# timeout_s = 10.0
+# owner_name = "Your Name"
+# seeds = ["example.com"]   # used when a task carries no targets
+
+# Candidate discovery: Gemini is ONE source among seeds/file/itself; every domain
+# is still verified by form-outreach before it can become a proposal.
+# `agentcal forms collect` refreshes the pool; `agentcal forms allow <domain>`
+# trusts a suggested domain; the weekly Calendar task verifies a bounded batch.
+[forms.collect]
+enabled = false
+sources = ["seeds", "file", "gemini"]
+# file_path = "config/form_candidates.json"
+# gemini_instance_id = ""   # doctor browsersConnected[].instanceId; first when empty
+gemini_ttl_days = 7
+gemini_daily_budget = 2
+# gemini_timeout_s = 300
+max_candidates = 20
+verify_per_run = 3          # bounded per task, keeps the run under the lease
+renderer_enabled = true     # CDP-rendered fallback for SPA contact forms
+# Raise core.lease_ttl_s (default 90) if verify_per_run > 3 with rendering enabled.
+# renderer_wait_ms = 2500
 
 # Campaign planner: product profiles in config/products, playbooks in config/playbooks.
 # The planner only writes publish_requests; approved requests are handed to the

@@ -25,6 +25,7 @@ class TickReport:
     projected: int = 0
     notified: int = 0
     campaign: dict = field(default_factory=dict)
+    forms: dict = field(default_factory=dict)
 
 
 class Supervisor:
@@ -40,6 +41,7 @@ class Supervisor:
         notifier=None,
         clock=utcnow,
         campaign=None,
+        forms=None,
     ):
         self.conn = conn
         self.cfg = cfg
@@ -50,6 +52,7 @@ class Supervisor:
         self.poller = poller
         self.notifier = notifier
         self.campaign = campaign
+        self.forms = forms
         self.clock = clock
 
     def tick_once(self) -> TickReport:
@@ -67,6 +70,8 @@ class Supervisor:
         report.executed = self.executor.run_due(limit=2)
         if self.campaign is not None:
             report.campaign = self._campaign_tick()
+        if self.forms is not None:
+            report.forms = self._forms_tick()
         report.projected = self.projector.flush()
         if self.notifier is not None:
             report.notified = self.notifier.flush()
@@ -87,6 +92,24 @@ class Supervisor:
                 self.campaign.mark_notified(sent)
                 result["summary_sent"] = len(sent)
         return result
+
+    def _forms_tick(self) -> dict:
+        """Refresh candidates when due, then send one review card per batch."""
+        report: dict = {}
+        if self.cfg.collect.enabled:
+            from .candidates import collect_candidates
+
+            report["collect"] = collect_candidates(
+                self.conn, self.cfg, artifacts_dir=self.cfg.core.artifacts_dir
+            )
+        if self.notifier is None:
+            return report
+        pending = self.forms.pending_review(limit=8)
+        sent = self.notifier.forms_summary(pending)
+        if sent:
+            self.forms.mark_notified(sent)
+        report.update({"pending": len(pending), "notified": len(sent)})
+        return report
 
     def run_forever(self) -> None:
         while True:

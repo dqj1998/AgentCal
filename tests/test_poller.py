@@ -103,6 +103,22 @@ class PollerTest(unittest.TestCase):
         )
         self.assertEqual(parsed["language"], "ja")
 
+    def test_form_outreach_envelope_keys_reach_the_command(self):
+        env = envelope(agent="form-outreach")
+        env["targets"] = ["https://a.example"]
+        env["count"] = 3
+        env["copy"] = "we build x"
+        env.pop("sig", None)
+        self.cal.add(make_event(desc=description(env=sign(SECRET, env))))
+        self.poller.tick()
+        parsed = json.loads(
+            self.conn.execute("SELECT parsed_json FROM commands").fetchone()["parsed_json"]
+        )
+        self.assertEqual(parsed["agent"], "form-outreach")
+        self.assertEqual(parsed["targets"], ["https://a.example"])
+        self.assertEqual(parsed["count"], 3)
+        self.assertEqual(parsed["copy"], "we build x")
+
     def test_modified_past_event_is_not_reingested(self):
         self.cal.add(make_event(start="2026-01-01T08:00:00Z", summary="past"))
         self.poller.tick()
@@ -114,6 +130,24 @@ class PollerTest(unittest.TestCase):
         self.assertEqual(self._count("commands"), 1)
         self.scheduler.apply_commands()
         self.assertEqual(self._count("tasks"), 1)
+
+    def test_time_only_revision_of_past_event_reschedules_pending_task(self):
+        self.cal.add(make_event(start="2026-01-01T08:00:00Z", summary="timed"))
+        self.poller.tick()
+        self.scheduler.apply_commands()
+        task = self.conn.execute("SELECT * FROM tasks").fetchone()
+        self.assertEqual(task["due_at"], "2026-01-01T08:00:00Z")
+
+        # The user moves the event to another time that is already past when
+        # polled. It is not a re-run of stale content: the task must follow it.
+        self.cal.add(make_event(start="2026-01-01T07:50:00Z", summary="timed"))
+        stats = self.poller.tick()
+        self.assertEqual(stats.skipped_past, 0)
+        self.assertEqual(self._count("commands"), 2)
+        self.assertEqual(self.scheduler.apply_commands(), 0)
+        moved = self.conn.execute("SELECT * FROM tasks WHERE id=?", (task["id"],)).fetchone()
+        self.assertEqual(moved["not_before"], "2026-01-01T07:50:00Z")
+        self.assertEqual(moved["due_at"], "2026-01-01T07:50:00Z")
 
     def test_modified_future_event_is_reingested(self):
         self.cal.add(make_event(start="2026-01-02T08:00:00Z", summary="future"))

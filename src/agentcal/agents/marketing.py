@@ -4,9 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import timedelta
 from pathlib import Path
 
-from ..clock import iso, utcnow
+from ..clock import iso, parse_iso, utcnow
 from ..llm.copywrite import Copywriter
 from ..runner.protocol import Agent, AgentError, Step
 from .outlets import build_outlet, outlet_copy_contract, outlet_language, outlet_max_chars
@@ -66,6 +67,9 @@ class MarketingAgent(Agent):
         settings = ctx.get("settings") or self.settings
         task = ctx.get("task") or {}
         if step.kind == "generate":
+            # Siblings only start once the primary outlet has published and
+            # shared its link; deferring keeps the attempt budget intact.
+            self._wait_for_primary(task, settings)
             return self._generate(task, settings)
         outlet = self._outlet_obj(task, settings)
         media = task.get("media") or task.get("images") or []
@@ -101,6 +105,51 @@ class MarketingAgent(Agent):
         self._outlet = build_outlet(name, self._outlet_spec(name), settings)
         return self._outlet
 
+    def _primary_outlet(self, settings: dict) -> str:
+        return str(((settings.get("marketing") or {}).get("primary_outlet") or "")).strip().lower()
+
+    def _wait_path(self, settings: dict, task: dict, primary: str) -> Path:
+        root = Path(settings.get("artifacts_dir") or "artifacts") / "links"
+        key = safe_name(_event_id(task) or str(task.get("id") or "task"))
+        return root / f"{key}-{safe_name(primary)}.wait"
+
+    def _wait_for_primary(self, task: dict, settings: dict) -> None:
+        """Hold a sibling outlet until the primary publishes, with a deadline.
+
+        The shared links file is the only cross-task signal: the primary writes
+        its URL there on success. A deferral is a time-based refusal, so the
+        executor requeues the task without spending an attempt. The deadline
+        keeps a failed or human-blocked primary from stalling siblings forever
+        (they then publish without the link, as the brief allows).
+        """
+        primary = self._primary_outlet(settings)
+        if not primary or self._outlet_name(task) == primary:
+            return
+        if self._read_links(settings, task).get(primary):
+            return
+        spec = settings.get("marketing") or {}
+        try:
+            wait_s = max(int(spec.get("primary_wait_s", 600)), 30)
+        except (TypeError, ValueError):
+            wait_s = 600
+        path = self._wait_path(settings, task, primary)
+        now = utcnow()
+        try:
+            deadline = parse_iso(path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            deadline = now + timedelta(seconds=wait_s)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(iso(deadline), encoding="utf-8")
+            except OSError:
+                pass
+        if now >= deadline:
+            return
+        retry = max(1, min(30, int((deadline - now).total_seconds())))
+        raise AgentError(
+            "human_required", f"defer:retry_after_s={retry}:waiting_for_{primary}"
+        )
+
     @staticmethod
     def _read_links(settings: dict, task: dict) -> dict:
         try:
@@ -128,33 +177,66 @@ class MarketingAgent(Agent):
     def _with_published_link(
         self, task: dict, settings: dict, outlet, spec: dict, text: str, limit: int
     ) -> str:
-        """Add the Medium link when it is already available; skip if it would not fit."""
-        url = str(self._read_links(settings, task).get("medium") or "").strip()
-        if not url or outlet.name == "medium" or not url.startswith(("http://", "https://")):
+        """Add the primary outlet's link when available; skip if it would not fit."""
+        primary = self._primary_outlet(settings) or "medium"
+        url = str(self._read_links(settings, task).get(primary) or "").strip()
+        if not url or outlet.name == primary or not url.startswith(("http://", "https://")):
             return text
-        note = f"Read the full story: {url}"
+        full_note = f"Read the full story: {url}"
+        short_note = f"Full story: {url}"
         outlet_spec = getattr(outlet, "spec", None) or spec or {}
         is_thread = bool(outlet_spec.get("thread") or getattr(outlet, "thread_max_parts", None))
         if is_thread:
-            parts = re.split(r"(?m)^[ \t]*---[ \t]*$", text)
+            parts = [part.strip() for part in re.split(r"(?m)^[ \t]*---[ \t]*$", text) if part.strip()]
+            if not parts:
+                return text
             max_parts = int(
                 outlet_spec.get("thread_max_parts")
                 or getattr(outlet, "thread_max_parts", 0)
                 or 8
             )
-            # A full thread cannot take a ninth post; put the link in the last one.
+            # X's first post is the one readers see without expanding the thread,
+            # so put the link there when it fits instead of hiding it at the end.
+            if outlet_spec.get("link_in_first"):
+                for note in (full_note, short_note):
+                    candidate = parts[0].rstrip() + " " + note
+                    if outlet.measure(candidate) <= limit:
+                        parts[0] = candidate
+                        return "\n\n---\n\n".join(parts)
+            # Otherwise the last post carries the link, as in a Bluesky thread.
             if len(parts) < max_parts:
-                candidate = text.rstrip() + "\n\n---\n\n" + note
+                for note in (full_note, short_note):
+                    candidate = text.rstrip() + "\n\n---\n\n" + note
+                    if outlet.measure(candidate) <= limit:
+                        return candidate
             else:
-                candidate = text.rstrip() + " " + note
-                if outlet.measure(candidate) > limit:
-                    # No room to extend the final post: replace it with the link
-                    # post so the thread stays within both caps and still links.
-                    candidate = "\n\n---\n\n".join(
-                        [part.strip() for part in parts[:-1]] + [note]
-                    )
-        else:
+                for note in (full_note, short_note):
+                    candidate = text.rstrip() + " " + note
+                    if outlet.measure(candidate) <= limit:
+                        return candidate
+                # No room to extend the final post: replace it with the link post.
+                candidate = "\n\n---\n\n".join(
+                    [part.strip() for part in parts[:-1]] + [short_note]
+                )
+                return candidate if outlet.measure(candidate) <= limit else text
+            return text
+        notes = (full_note, short_note)
+        for note in notes:
             candidate = text.rstrip() + "\n\n" + note
+            if outlet.measure(candidate) <= limit:
+                return candidate
+        # A tight cap must not silently drop the link: make room by trimming
+        # trailing sentences, but never gut more than half the article for it.
+        body = text.rstrip()
+        while body and outlet.measure(body + "\n\n" + short_note) > limit:
+            # Search before the final character: cutting at a trailing period
+            # would shave nothing and loop forever on a one-sentence body.
+            head = body[:-1]
+            cut = max(head.rfind("."), head.rfind("!"), head.rfind("?"))
+            if cut <= 0 or cut < len(body) // 2:
+                return text
+            body = body[: cut + 1].rstrip()
+        candidate = body + "\n\n" + short_note if body else text
         return candidate if outlet.measure(candidate) <= limit else text
 
     def _copy_path(self, task: dict, outlet_name: str, settings: dict) -> Path:

@@ -25,6 +25,25 @@ log = logging.getLogger(__name__)
 _DEFER_RETRY = re.compile(r"(?:defer|publish_blocked):retry_after_s=(\d+)")
 MAX_DEFER_S = 7 * 86400
 
+# A brief that asks for a cover gets one even when the calendar event has no Drive
+# attachment. The same cached file is shared by every sibling outlet of the event.
+_COVER_REQUEST = re.compile(
+    r"(封面|配图|插图|cover image|featured image|hero image|generate (?:an )?image|create (?:an )?image)",
+    re.I,
+)
+_MEDIA_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+}
+_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_MAX_VIDEO_BYTES = 100 * 1024 * 1024
+
 
 def defer_retry_until(detail: str, now: datetime) -> datetime | None:
     """`defer:retry_after_s=N` becomes a concrete wall-clock retry time."""
@@ -45,6 +64,7 @@ class Executor:
         runner=None,
         vault=None,
         attachment_fetcher=None,
+        image_generator=None,
     ):
         self.conn = conn
         self.cfg = cfg
@@ -53,6 +73,7 @@ class Executor:
         self.runner = runner or WorkerRunner()
         self.vault = vault
         self.attachment_fetcher = attachment_fetcher
+        self.image_generator = image_generator
         self.artifacts_dir = Path(cfg.core.artifacts_dir)
 
     # ------------------------------------------------------------------ public
@@ -70,6 +91,65 @@ class Executor:
         return LocalRunner()
 
     # ----------------------------------------------------------------- internals
+    def _local_media(self, intent: dict) -> list[dict]:
+        """Materialise ``local_media`` paths, confined to the artifacts tree."""
+        root = self.artifacts_dir.resolve()
+        out: list[dict] = []
+        for entry in intent.get("local_media") or []:
+            value = entry.get("path") if isinstance(entry, dict) else entry
+            if not value:
+                continue
+            path = Path(str(value))
+            if path.is_absolute() or ".." in path.parts:
+                raise AgentError("policy", "local_media_path")
+            resolved = (root / path).resolve()
+            if resolved != root and root not in resolved.parents:
+                raise AgentError("policy", "local_media_path")
+            if resolved.is_symlink() or not resolved.is_file():
+                raise AgentError("policy", "local_media_missing")
+            mime = _MEDIA_MIME.get(resolved.suffix.lower(), "application/octet-stream")
+            cap = _MAX_VIDEO_BYTES if mime.startswith("video/") else _MAX_IMAGE_BYTES
+            if resolved.stat().st_size > cap:
+                raise AgentError("policy", "local_media_too_large")
+            title = str(entry.get("title") or resolved.name) if isinstance(entry, dict) else resolved.name
+            out.append({"path": str(resolved), "mime": mime, "title": title})
+        return out
+
+    def _ensure_cover(
+        self, materialized: dict, intent: dict, title: str, event_key: str
+    ) -> None:
+        """Generate one cover per event when the brief asks for it and none was supplied."""
+        if materialized.get("images") or materialized.get("media"):
+            return
+        brief = str(intent.get("prompt") or "")
+        explicit = intent.get("cover") or intent.get("cover_prompt") or intent.get("image_prompt")
+        if not explicit and not (_COVER_REQUEST.search(brief) or _COVER_REQUEST.search(title or "")):
+            return
+        if not self.cfg.llm.image_model:
+            log.warning("cover requested but [llm] image_model is empty; publishing without one")
+            return
+        dest = self.artifacts_dir / "covers" / f"{event_key}-cover.png"
+        if not dest.exists():
+            from .llm.imagegen import ImageGenerator
+
+            generator = self.image_generator or ImageGenerator(
+                {
+                    "base_url": self.cfg.llm.image_base_url or self.cfg.llm.copywrite_base_url,
+                    "model": self.cfg.llm.image_model,
+                    "key_name": self.cfg.llm.image_key_name,
+                    "timeout_s": self.cfg.llm.image_timeout_s,
+                    "size": self.cfg.llm.image_size,
+                }
+            )
+            generator.generate(
+                title=title or "",
+                brief=str(explicit or brief),
+                dest=dest,
+            )
+        item = {"path": str(dest), "mime": "image/png", "title": "cover"}
+        materialized.setdefault("images", []).append(item)
+        materialized.setdefault("media", []).append(item)
+
     def _needs_profile(self, task: sqlite3.Row) -> bool:
         from .agents.outlets import outlet_needs_profile
 
@@ -123,6 +203,24 @@ class Executor:
             except Exception as exc:  # noqa: BLE001 - an attachment failure must fail only this run
                 self.fsm.fail(run["id"], "transient", f"attachment:{type(exc).__name__}")
                 return
+        try:
+            local = self._local_media(intent)
+            if local:
+                materialized.setdefault("images", []).extend(local)
+                materialized.setdefault("media", []).extend(local)
+            event_key = re.sub(
+                r"[^A-Za-z0-9_.-]",
+                "_",
+                str(intent.get("event_id") or task["event_id"] or task["id"]),
+            )[:100]
+            if task["agent"] == "marketing":
+                self._ensure_cover(materialized, intent, task["title"], event_key)
+        except AgentError as exc:
+            self.fsm.fail(run["id"], exc.error_class, str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - a cover failure must fail only this run
+            self.fsm.fail(run["id"], "transient", f"cover:{type(exc).__name__}")
+            return
 
         agent_name = task["agent"] or "noop"
         outlet = task["outlet"] if "outlet" in task.keys() else None
@@ -154,16 +252,31 @@ class Executor:
                 "allowed_domains": domains,
                 "outlet": {"name": outlet, "spec": outlet_spec} if outlet else None,
                 "outlets": {name: dict(spec) for name, spec in self.cfg.outlets.items()},
+                "marketing": {
+                    "primary_outlet": str(
+                        getattr(self.cfg.agents.get("marketing"), "primary_outlet", "") or ""
+                    ),
+                },
                 "copywrite": {
                     "base_url": self.cfg.llm.copywrite_base_url,
                     "model": self.cfg.llm.copywrite_model,
                     "key_name": self.cfg.llm.copywrite_key_name,
                     "timeout_s": self.cfg.llm.copywrite_timeout_s,
                 },
+                "image": {
+                    "base_url": self.cfg.llm.image_base_url or self.cfg.llm.copywrite_base_url,
+                    "model": self.cfg.llm.image_model,
+                    "key_name": self.cfg.llm.image_key_name,
+                    "timeout_s": self.cfg.llm.image_timeout_s,
+                    "size": self.cfg.llm.image_size,
+                },
                 "max_actions_per_min_per_domain": self.cfg.policy.max_actions_per_min_per_domain,
+                "owner_email": self.cfg.core.owner_email,
+                "forms": asdict(self.cfg.forms),
                 "artifacts_dir": str(self.artifacts_dir),
                 "db_path": self.cfg.core.db_path,
                 "campaign": asdict(self.cfg.campaign),
+                "collect": asdict(self.cfg.collect),
                 "browser": {
                     "mode": self.cfg.browser.mode,
                     "cdp_endpoint": self.cfg.browser.cdp_endpoint,

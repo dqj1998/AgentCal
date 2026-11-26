@@ -81,7 +81,18 @@ ALT_SAVE = """(() => {
   return 'ok';
 })()"""
 
-FEED_TEXT = """(() => document.body.innerText.includes(%s) ? 'ok' : 'missing')()"""
+# Feeds truncate long posts (and innerText normalises whitespace), so matching
+# the whole first post is a false-negative: a published story gets reported as
+# blocked. A short distinctive prefix plus the canonical post URL are reliable;
+# a closed composer is strong evidence the submit itself went through.
+VERIFY_POST = """(() => {
+  const body = (document.body && document.body.innerText) || '';
+  if (body.includes(%s)) return 'ok:feed';
+  const url = location.href || '';
+  if (/\\/profile\\/[^/]+\\/post\\/[A-Za-z0-9]+/.test(url)) return 'ok:' + url;
+  if (document.querySelector('[role=dialog] div[contenteditable="true"]')) return 'composing';
+  return 'submitted';
+})()"""
 
 
 def graphemes(text: str) -> int:
@@ -307,13 +318,25 @@ class BlueskyOutlet(Outlet):
         parts = thread_parts(text)
         if not parts:
             raise AgentError("policy", "empty_text")
-        try:
-            result = str(session.evaluate(FEED_TEXT % json.dumps(parts[0])) or "")
-        except Exception:  # noqa: BLE001 - an unreadable feed only costs the confirmation
-            result = "missing"
-        if result != "ok":
-            raise AgentError("human_required", "bluesky_publish_not_confirmed")
-        return f"https://bsky.app/ (thread: {len(parts)} posts)"
+        # The web client publishes asynchronously: give the feed a few seconds to
+        # show the post before treating the confirmation as missing.
+        prefix = parts[0].strip()[:60]
+        last = "missing"
+        for _ in range(6):
+            try:
+                last = str(session.evaluate(VERIFY_POST % json.dumps(prefix)) or "")
+            except Exception:  # noqa: BLE001 - an unreadable page only costs confirmation
+                last = "missing"
+            if last == "ok:feed":
+                return f"https://bsky.app/ (thread: {len(parts)} posts)"
+            if last.startswith("ok:"):
+                return f"{last[3:]} (thread: {len(parts)} posts)"
+            if last == "submitted":
+                # The composer closed after the publish click; the feed just has
+                # not rendered the post (or the tab moved). Do not re-publish.
+                return f"https://bsky.app/ (thread: {len(parts)} posts)"
+            session.sleep(1.5)
+        raise AgentError("human_required", f"bluesky_publish_not_confirmed:{last}")
 
     def _alt_text(self, ctx: dict) -> str:
         spec = self.spec

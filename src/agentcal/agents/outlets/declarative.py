@@ -54,6 +54,9 @@ BUILTIN_SITES = {
         "thread_selector": "[data-testid='tweetTextarea_%d']",
         "thread_add": "[data-testid='addButton']",
         "thread_max_parts": 8,
+        # The link belongs in the first post; a trailing link post is easy to miss
+        # when readers never expand the thread.
+        "link_in_first": True,
         "file_selector": "input[type='file'][data-testid='fileInput']",
         "media_ready": "[data-testid='attachments'] img, [data-testid='attachments'] video",
         "max_images": 4,
@@ -73,8 +76,10 @@ BUILTIN_SITES = {
         "file_selector": "input[type='file']",
         # The insert menu's "+" is hover-only and off-screen; a pasted file uploads too.
         "media_paste": True,
-        # The first image of an empty draft is a leading figure without the
-        # editorImageParagraph testid, so match any uploaded image in the body.
+        # Upload right after the title's Enter, while the body is still empty: the
+        # image becomes a leading figure (the article's cover) instead of a
+        # trailing one pasted below the finished text. The first image of an
+        # empty draft has no editorImageParagraph testid, so match any body image.
         "media_ready": "div.postArticle-content figure img[src^='http']",
         "max_images": 6,
         "draft_selector": "div.postArticle-content",
@@ -89,7 +94,9 @@ BUILTIN_SITES = {
         "heading_levels": {2: 2, 3: 4},
         "click_before_type": True,
         "paragraphs": True,
-        "upload_after": "verify_text",
+        # Paste the cover into the empty paragraph the title's Enter just minted,
+        # so it sits at the top of the article instead of after the body text.
+        "upload_after": "press_enter",
         "ops": [
             {"op": "goto", "target": "compose_url"},
             {"op": "wait_visible", "selector": "title_selector"},

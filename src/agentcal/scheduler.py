@@ -14,7 +14,17 @@ log = logging.getLogger(__name__)
 
 # Only the inputs matter: a moved due time is not new content either, but it does
 # move the schedule of still-pending tasks (see _reschedule_moved).
-CONTENT_FIELDS = ("title", "agent", "outlets", "attachments", "prompt", "language")
+CONTENT_FIELDS = (
+    "title",
+    "agent",
+    "outlets",
+    "attachments",
+    "prompt",
+    "language",
+    "targets",
+    "copy",
+    "count",
+)
 # Re-running any of these would duplicate work or fight a pending human decision.
 SKIP_DUPLICATE_STATES = ("pending", "claimed", "running", "success", "blocked_human")
 # Campaign publishing fields passed through to the publishing agent's intent.
@@ -38,9 +48,17 @@ CAMPAIGN_PLAN_INTENT_KEYS = (
     "max_items",
     "window_days",
 )
+# Form outreach reads these from intent; submission itself stays manual.
+FORM_INTENT_KEYS = ("targets", "count", "copy")
 
 
-def _content_key(parsed: dict) -> str:
+def content_key(parsed: dict) -> str:
+    """Identity of the work itself: a changed due time is not new content.
+
+    Shared with the calendar poller so it can tell a time-only edit (which must
+    reach this scheduler and move pending tasks) from a content edit of an
+    already-ingested past event (which must not fan out again).
+    """
     return json.dumps(
         {key: parsed.get(key) for key in CONTENT_FIELDS}, sort_keys=True, default=str
     )
@@ -100,11 +118,12 @@ class Scheduler:
                         }
                         # Campaign whitelist: only these keys cross the command -> task boundary;
                         # the publishing agent reads them from intent, never from plan.json.
-                        passthrough = (
-                            CAMPAIGN_PLAN_INTENT_KEYS
-                            if parsed.get("agent") == "campaign"
-                            else CAMPAIGN_INTENT_KEYS
-                        )
+                        if parsed.get("agent") == "campaign":
+                            passthrough = CAMPAIGN_PLAN_INTENT_KEYS
+                        elif parsed.get("agent") == "form-outreach":
+                            passthrough = FORM_INTENT_KEYS
+                        else:
+                            passthrough = CAMPAIGN_INTENT_KEYS
                         for key in passthrough:
                             if key in parsed and parsed[key] not in (None, "", [], False):
                                 intent[key] = parsed[key]
@@ -148,7 +167,7 @@ class Scheduler:
         event_id = str(parsed.get("event_id") or "")
         if row["source"] != "calendar" or not event_id:
             return {}
-        key = _content_key(parsed)
+        key = content_key(parsed)
         previous = self.conn.execute(
             "SELECT idem_key, parsed_json FROM commands "
             "WHERE source='calendar' AND raw_ref=? AND applied_at IS NOT NULL AND idem_key<>? "
@@ -161,7 +180,7 @@ class Scheduler:
                 prev_parsed = json.loads(prev["parsed_json"] or "{}")
             except ValueError:
                 continue
-            if _content_key(prev_parsed) != key:
+            if content_key(prev_parsed) != key:
                 continue
             for outlet in outlets:
                 if outlet in skip:
@@ -198,4 +217,11 @@ class Scheduler:
             name = str(value).strip().lower()
             if name and name not in names:
                 names.append(name)
+        # The primary outlet publishes first: later outlets share its link through
+        # the event's links file, so fan-out order is part of the contract.
+        primary = str(getattr(self.cfg.agents.get("marketing"), "primary_outlet", "") or "")
+        primary = primary.strip().lower()
+        if primary and primary in names and names[0] != primary:
+            names.remove(primary)
+            names.insert(0, primary)
         return names or [None]

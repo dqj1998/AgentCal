@@ -218,3 +218,106 @@ class ExecutorOutletTest(unittest.TestCase):
         self.assertTrue(executor._needs_profile(rows["tsk_browser"]))
         self.assertFalse(executor._needs_profile(rows["tsk_api"]))
         self.assertFalse(executor._needs_profile(rows["tsk_scan"]))
+
+    def test_cover_is_generated_when_the_brief_asks_for_one(self):
+        self.cfg = replace(self.cfg, llm=replace(self.cfg.llm, image_model="img-model"))
+        insert_task(
+            self.conn,
+            self.cfg,
+            task_id="tsk_cover",
+            event_id="evt_cover",
+            agent="marketing",
+            outlet="telegraph",
+            intent={
+                "prompt": "expand into an English article and a cover image, then publish",
+                "outlet": "telegraph",
+            },
+        )
+        generator = FakeImageGenerator()
+        runner = CaptureRunner()
+        executor = Executor(
+            self.conn,
+            self.cfg,
+            self.fsm,
+            self.clock,
+            runner=runner,
+            vault=Vault(VAULT_KEY),
+            image_generator=generator,
+        )
+        self.assertEqual(executor.run_due(1), 1)
+        request = runner.requests[0]
+        self.assertEqual(len(generator.calls), 1)
+        self.assertEqual(request["settings"]["image"]["model"], "img-model")
+        self.assertEqual(len(request["task"]["images"]), 1)
+        self.assertEqual(Path(request["task"]["images"][0]["path"]).name, "evt_cover-cover.png")
+        self.assertTrue(Path(request["task"]["images"][0]["path"]).is_file())
+
+    def test_cover_is_cached_for_sibling_outlets(self):
+        self.cfg = replace(self.cfg, llm=replace(self.cfg.llm, image_model="img-model"))
+        for task_id in ("tsk_a", "tsk_b"):
+            insert_task(
+                self.conn,
+                self.cfg,
+                task_id=task_id,
+                event_id="evt_siblings",
+                agent="marketing",
+                outlet="telegraph",
+                intent={"prompt": "write an article and generate a cover image", "outlet": "telegraph"},
+            )
+        generator = FakeImageGenerator()
+        runner = CaptureRunner()
+        executor = Executor(
+            self.conn,
+            self.cfg,
+            self.fsm,
+            self.clock,
+            runner=runner,
+            vault=Vault(VAULT_KEY),
+            image_generator=generator,
+        )
+        self.assertEqual(executor.run_due(2), 2)
+        self.assertEqual(len(generator.calls), 1)
+        paths = [r["task"]["images"][0]["path"] for r in runner.requests]
+        self.assertEqual(paths[0], paths[1])
+
+    def test_local_media_is_materialized_within_the_artifacts_tree(self):
+        image = self.tmp / "artifacts" / "images" / "a.png"
+        image.parent.mkdir(parents=True, exist_ok=True)
+        image.write_bytes(b"png")
+        insert_task(
+            self.conn,
+            self.cfg,
+            task_id="tsk_local",
+            agent="marketing",
+            outlet="telegraph",
+            intent={"prompt": "p", "outlet": "telegraph", "local_media": ["images/a.png"]},
+        )
+        runner = CaptureRunner()
+        self.assertEqual(self._executor(runner).run_due(1), 1)
+        self.assertEqual(runner.requests[0]["task"]["images"][0]["mime"], "image/png")
+        self.assertEqual(Path(runner.requests[0]["task"]["images"][0]["path"]).resolve(), image.resolve())
+
+    def test_local_media_path_traversal_blocks_the_task(self):
+        insert_task(
+            self.conn,
+            self.cfg,
+            task_id="tsk_escape",
+            agent="marketing",
+            outlet="telegraph",
+            intent={"prompt": "p", "outlet": "telegraph", "local_media": ["../secret.png"]},
+        )
+        runner = CaptureRunner()
+        self.assertEqual(self._executor(runner).run_due(1), 1)
+        self.assertEqual(runner.requests, [])
+        self.assertEqual(self.conn.execute("SELECT state FROM tasks").fetchone()["state"], "failed")
+
+
+class FakeImageGenerator:
+    def __init__(self):
+        self.calls = []
+
+    def generate(self, *, title, brief, dest):
+        self.calls.append((title, brief, dest))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return dest

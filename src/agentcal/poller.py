@@ -17,11 +17,14 @@ from .fsm import Fsm, new_id
 from .llm.router import LlmUnavailable
 from .policy import Verdict, evaluate_calendar
 from .projector import NOTICE_MARKER
+from .scheduler import content_key
 
 log = logging.getLogger(__name__)
 
 # Campaign planning fields a signed calendar envelope may carry into the command.
 CAMPAIGN_EVENT_KEYS = ("campaign", "product_id", "beat", "horizon_days", "mode", "max_items", "window_days")
+# Form-outreach inputs: target sites, how many proposals, and the copy to place.
+FORM_EVENT_KEYS = ("targets", "count", "copy")
 
 
 @dataclass
@@ -117,9 +120,6 @@ class CalendarPoller:
         if self._is_self_write(event):
             stats.skipped_self += 1
             return
-        if self._is_past_rerun(event):
-            stats.skipped_past += 1
-            return
 
         prompt, _log, params_b64 = parse_description(event.get("description", ""))
         signature_ok, reason = False, "no_params"
@@ -163,9 +163,15 @@ class CalendarPoller:
         }
         if isinstance(language, str) and language.strip():
             parsed["language"] = language.strip()
-        for key in CAMPAIGN_EVENT_KEYS:
+        for key in self._envelope_keys(agent):
             if key in envelope and envelope[key] not in (None, ""):
                 parsed[key] = envelope[key]
+        # Checked after parsing: a moved calendar time is a content-identical
+        # revision that must still reach the scheduler, even when the new start
+        # is already past. Only content edits of a known past event are dropped.
+        if self._is_past_rerun(event, parsed):
+            stats.skipped_past += 1
+            return
         with tx(self.conn):
             cur = self.conn.execute(
                 """INSERT OR IGNORE INTO commands(
@@ -189,6 +195,14 @@ class CalendarPoller:
                 stats.created += 1
             else:
                 stats.rejected += 1
+
+    @staticmethod
+    def _envelope_keys(agent: str | None) -> tuple[str, ...]:
+        if agent == "campaign":
+            return CAMPAIGN_EVENT_KEYS
+        if agent == "form-outreach":
+            return FORM_EVENT_KEYS
+        return ()
 
     @staticmethod
     def _attachments(event: dict) -> list[dict]:
@@ -233,7 +247,7 @@ class CalendarPoller:
         ).fetchone()
         return row is not None and row["updated"] == event.get("updated")
 
-    def _is_past_rerun(self, event: dict) -> bool:
+    def _is_past_rerun(self, event: dict, parsed: dict) -> bool:
         if not self.cfg.core.skip_past_reruns:
             return False
         event_id = event.get("id") or ""
@@ -246,9 +260,20 @@ class CalendarPoller:
         if start >= self.clock():
             return False
         prior = self.conn.execute(
-            "SELECT 1 FROM commands WHERE source='calendar' AND raw_ref=? LIMIT 1", (event_id,)
+            "SELECT parsed_json FROM commands WHERE source='calendar' AND raw_ref=? "
+            "ORDER BY received_at DESC LIMIT 1",
+            (event_id,),
         ).fetchone()
-        return prior is not None
+        if prior is None:
+            return False
+        # A time-only edit is how the user reschedules a task. It must be
+        # ingested so the scheduler can move the still-pending task to the new
+        # time; skipping it would leave the run on the old calendar time.
+        try:
+            previous = json.loads(prior["parsed_json"] or "{}")
+        except ValueError:
+            previous = {}
+        return content_key(previous) != content_key(parsed)
 
     def _cursor(self) -> str | None:
         row = self.conn.execute("SELECT cursor FROM projector_state WHERE kind='calendar'").fetchone()
