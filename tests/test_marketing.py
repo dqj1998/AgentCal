@@ -97,6 +97,36 @@ class MarketingTest(unittest.TestCase):
         links = json.loads((self.tmp / "links" / "evt_shared.json").read_text())
         self.assertEqual(links["fake"], "https://example.test/hello copy")
 
+    def test_sibling_defers_until_the_primary_publishes(self):
+        self.task["event_id"] = "evt_wait"
+        self.settings["outlet"]["spec"] = {"max_chars": 200}
+        self.settings["marketing"] = {"primary_outlet": "medium"}
+        with self.assertRaises(AgentError) as exc:
+            self._run()
+        self.assertEqual(exc.exception.error_class, "human_required")
+        self.assertIn("defer:retry_after_s=", str(exc.exception))
+        self.assertIn("waiting_for_medium", str(exc.exception))
+
+        links = self.tmp / "links" / "evt_wait.json"
+        links.parent.mkdir(parents=True, exist_ok=True)
+        links.write_text(json.dumps({"medium": "https://medium.com/p/abc"}), encoding="utf-8")
+        results = self._run()
+        self.assertIn("https://medium.com/p/abc", json.loads(Path(results[0]).read_text())["text"])
+
+    def test_primary_outlet_never_waits_for_itself(self):
+        self.settings["marketing"] = {"primary_outlet": "fake"}
+        results = self._run()
+        self.assertEqual(json.loads(Path(results[0]).read_text())["outlet"], "fake")
+
+    def test_sibling_stops_waiting_after_the_deadline(self):
+        self.task["event_id"] = "evt_expired"
+        self.settings["marketing"] = {"primary_outlet": "medium"}
+        wait = self.tmp / "links" / "evt_expired-medium.wait"
+        wait.parent.mkdir(parents=True, exist_ok=True)
+        wait.write_text("2020-01-01T00:00:00Z", encoding="utf-8")
+        results = self._run()
+        self.assertEqual(json.loads(Path(results[0]).read_text())["text"], "hello copy")
+
     def test_medium_link_is_added_to_other_outlets_copy(self):
         self.task["event_id"] = "evt_shared"
         self.settings["outlet"]["spec"] = {"max_chars": 200}
@@ -146,6 +176,61 @@ class MarketingTest(unittest.TestCase):
         payload = json.loads(Path(results[0]).read_text())
         self.assertEqual(payload["text"].count("\n---\n"), 1)
         self.assertTrue(payload["text"].rstrip().endswith("https://medium.com/p/abcdef"))
+
+    def test_x_link_lands_in_the_first_post(self):
+        self.task["event_id"] = "evt_x"
+        self.settings["outlet"]["spec"] = {
+            "thread": True,
+            "thread_max_parts": 8,
+            "max_chars": 280,
+            "link_in_first": True,
+        }
+        links_dir = self.tmp / "links"
+        links_dir.mkdir(parents=True, exist_ok=True)
+        (links_dir / "evt_x.json").write_text(
+            json.dumps({"medium": "https://medium.com/p/abcdef"}), encoding="utf-8"
+        )
+
+        class ThreadWriter(FakeWriter):
+            def write(self, **kwargs):
+                return {
+                    "text": "A hook that stands alone.\n\n---\n\nA body post.",
+                    "model": "m",
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                }
+
+        marketing.Copywriter = ThreadWriter
+        results = self._run()
+        parts = [part.strip() for part in json.loads(Path(results[0]).read_text())["text"].split("\n---\n")]
+        self.assertEqual(len(parts), 2)
+        self.assertIn("https://medium.com/p/abcdef", parts[0])
+        self.assertNotIn("medium.com", parts[1])
+
+    def test_link_survives_a_tight_char_cap(self):
+        self.task["event_id"] = "evt_tight"
+        self.settings["outlet"]["spec"] = {"max_chars": 110}
+        links_dir = self.tmp / "links"
+        links_dir.mkdir(parents=True, exist_ok=True)
+        (links_dir / "evt_tight.json").write_text(
+            json.dumps({"medium": "https://medium.com/p/abcdef"}), encoding="utf-8"
+        )
+
+        class TightWriter(FakeWriter):
+            def write(self, **kwargs):
+                return {
+                    "text": "This is a fairly long first sentence that sets up the whole idea. Tail.",
+                    "model": "m",
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                }
+
+        marketing.Copywriter = TightWriter
+        results = self._run()
+        text = json.loads(Path(results[0]).read_text())["text"]
+        self.assertIn("https://medium.com/p/abcdef", text)
+        self.assertIn("This is a fairly long first sentence that sets up the whole idea.", text)
+        self.assertLessEqual(len(text), 110)
 
     def test_note_defaults_to_japanese(self):
         self.outlet = NoteOutlet()

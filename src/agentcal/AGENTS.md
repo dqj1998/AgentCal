@@ -29,7 +29,7 @@ Run states: `leased | running | blocked | succeeded | failed | orphaned`.
 - Reconcile on every tick: expire approvals, turn expired leases into `orphaned`, and block as `unknown_side_effect` only when a `publish` step already started/finished; otherwise retry or fail.
 - Missed tasks (`pending`, `attempt=0`, past `due_at + grace_s`) follow `missed_policy`: `run_late` requeues, `ask` blocks. A deferred task keeps `attempt>=1`, so a long quota wait is never treated as a miss.
 - A deferred retry reuses the sealed copy and the saved draft: the draft already holds the body and its image, so typing and media upload are skipped until publish.
-- A changed calendar event whose start is in the past never re-runs once it has been ingested: the poller skips it (`skipped_past`, `core.skip_past_reruns`, default true). First-time ingestion of a past event still follows `missed_policy`.
+- A changed calendar event whose **content** changed and whose start is in the past never re-runs once ingested: the poller skips it (`skipped_past`, `core.skip_past_reruns`, default true). A **time-only** revision is still ingested so the scheduler can move a still-pending task to the new time (even if that time has just passed); first-time ingestion of a past event follows `missed_policy`.
 
 ## CONVENTIONS
 - Error classes are a closed vocabulary: `transient | policy | human_required | unknown_side_effect`. Agents raise `AgentError(error_class, message)`; the worker converts anything else to `transient`.

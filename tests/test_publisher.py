@@ -551,7 +551,7 @@ class DeclarativeOutletTest(unittest.TestCase):
         self.assertIn("投稿", publish.target)
         self.assertIn("Post", publish.target)
 
-    def test_medium_types_body_then_images_then_publishes_from_the_panel(self):
+    def test_medium_pastes_cover_first_then_body_and_publishes_from_the_panel(self):
         outlet = DeclarativeOutlet("medium", {}, {})
         task = {"prompt": "hello", "images": [{"path": "/tmp/a.jpg", "mime": "image/jpeg"}]}
         steps = outlet.steps(task)
@@ -564,9 +564,9 @@ class DeclarativeOutletTest(unittest.TestCase):
                 "clear_dom",
                 "type_title",
                 "press_enter",
+                "upload_files",
                 "type_text",
                 "verify_text",
-                "upload_files",
                 "publish",
                 "wait_visible",
                 "save_draft",
@@ -579,6 +579,12 @@ class DeclarativeOutletTest(unittest.TestCase):
         for step in steps:
             outlet.perform(step, context)
         self.assertIn(("paste_files", ["/tmp/a.jpg"]), self.session.calls)
+        # The cover must be pasted into the empty body paragraph (after the title's
+        # Enter) before the article text, not appended after it.
+        self.assertLess(
+            self.session.calls.index(("paste_files", ["/tmp/a.jpg"])),
+            self.session.calls.index(("paste_html", "p[data-testid='editorParagraphText']")),
+        )
         self.assertNotIn("chooser", [call[0] for call in self.session.calls])
         self.assertIn(("wait", "div.postArticle-content figure img[src^='http']"), self.session.calls)
         self.assertNotIn(("clear", "div.postArticle-content"), self.session.calls)

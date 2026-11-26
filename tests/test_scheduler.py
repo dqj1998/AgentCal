@@ -29,6 +29,7 @@ class SchedulerFanoutTest(unittest.TestCase):
         language=None,
         prompt="hello",
         due_at=None,
+        extra=None,
     ):
         parsed = {
             "title": "post",
@@ -41,6 +42,8 @@ class SchedulerFanoutTest(unittest.TestCase):
             parsed["language"] = language
         if due_at:
             parsed["due_at"] = due_at
+        if extra:
+            parsed.update(extra)
         self.conn.execute(
             """INSERT INTO commands(id, idem_key, source, actor_id, raw_ref, parsed_json,
                  signature_ok, policy_verdict, received_at, applied_at)
@@ -80,6 +83,23 @@ class SchedulerFanoutTest(unittest.TestCase):
         self.assertEqual(self.scheduler.apply_commands(), 1)
         intent = self.vault.open(self._tasks()[0]["intent_enc"])
         self.assertEqual(intent["language"], "ja")
+
+    def test_form_outreach_inputs_reach_the_task_intent(self):
+        self._command(
+            agent="form-outreach",
+            prompt="copy body",
+            extra={
+                "targets": ["https://a.example"],
+                "count": 3,
+                "copy": "copy body",
+            },
+        )
+        self.assertEqual(self.scheduler.apply_commands(), 1)
+        intent = self.vault.open(self._tasks()[0]["intent_enc"])
+        self.assertEqual(intent["agent"], "form-outreach")
+        self.assertEqual(intent["targets"], ["https://a.example"])
+        self.assertEqual(intent["count"], 3)
+        self.assertEqual(intent["copy"], "copy body")
 
     def test_absent_language_stays_none_in_the_intent(self):
         self._command(outlets=["x"])
@@ -172,6 +192,22 @@ class SchedulerFanoutTest(unittest.TestCase):
                 ("x", "2026-01-01T11:30:00Z", "2026-01-01T11:30:00Z"),
             ],
         )
+
+    def test_primary_outlet_is_materialised_first(self):
+        cfg = replace(
+            self.cfg,
+            agents={
+                **self.cfg.agents,
+                "marketing": AgentConfig(
+                    outlets=("x", "linkedin", "medium"), primary_outlet="medium"
+                ),
+            },
+        )
+        scheduler = Scheduler(self.conn, cfg, self.fsm, self.clock, self.vault)
+        self._command(outlets=["x", "linkedin", "medium"])
+        self.assertEqual(scheduler.apply_commands(), 3)
+        rows = self.conn.execute("SELECT outlet, created_at FROM tasks ORDER BY rowid").fetchall()
+        self.assertEqual([row["outlet"] for row in rows], ["medium", "x", "linkedin"])
 
     def test_time_only_revision_leaves_started_and_decided_tasks_alone(self):
         self._command(

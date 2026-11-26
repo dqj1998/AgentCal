@@ -24,6 +24,7 @@ class FakeSession:
         self.chooser_fail = False
         self.wait_fail = False
         self.url = "https://bsky.app/"
+        self.composer_open = False
         self.count_editors = True
 
     def click_selector(self, selector):
@@ -56,7 +57,11 @@ class FakeSession:
         if "includes(" in script:
             match = _INCLUDES.search(script)
             want = json.loads(match.group(1)) if match else ""
-            return "ok" if want in self.feed_text else "missing"
+            if want in self.feed_text:
+                return "ok:feed"
+            if "/post/" in self.url:
+                return "ok:" + self.url
+            return "composing" if self.composer_open else "submitted"
         if "location.href" in script:
             return self.url
         return ""
@@ -196,15 +201,35 @@ class BlueskyOutletTest(unittest.TestCase):
         self.assertIn(("click", bluesky.PUBLISH), self.session.calls)
         self.assertIn(("sleep", 5), self.session.calls)
 
-    def test_verify_accepts_a_visible_post_and_rejects_a_missing_one(self):
+    def test_verify_accepts_a_visible_post_and_rejects_a_still_open_composer(self):
         self.session.feed_text = "feed with hook inside"
         results = self._run(self._outlet(), "hook")
         self.assertIn("thread: 1 posts", results[-1])
         self.session.feed_text = "unrelated feed"
+        self.session.composer_open = True
         with self.assertRaises(AgentError) as ctx:
             self._run(self._outlet(), "hook")
         self.assertEqual(ctx.exception.error_class, "human_required")
         self.assertIn("bluesky_publish_not_confirmed", str(ctx.exception))
+
+    def test_verify_accepts_a_truncated_feed_by_its_prefix(self):
+        content = "hook " + "x" * 200  # within Bluesky's 300-grapheme cap
+        self.session.feed_text = "feed with " + content[:60]  # feed truncates the rest
+        results = self._run(self._outlet(), content)
+        self.assertIn("thread: 1 posts", results[-1])
+
+    def test_verify_accepts_a_post_url(self):
+        self.session.feed_text = "unrelated feed"
+        self.session.url = "https://bsky.app/profile/dqj/post/3k2abc"
+        results = self._run(self._outlet(), "hook")
+        self.assertIn("profile/dqj/post/3k2abc", results[-1])
+
+    def test_verify_does_not_block_when_the_composer_closed_after_publish(self):
+        # A published post may never render in the shared tab's feed; the
+        # composer closing after the publish click is still a success signal.
+        self.session.feed_text = "unrelated feed"
+        results = self._run(self._outlet(), "hook")
+        self.assertIn("thread: 1 posts", results[-1])
 
     def test_empty_content_is_policy_error(self):
         with self.assertRaises(AgentError) as ctx:

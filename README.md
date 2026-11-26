@@ -5,7 +5,7 @@ A local-first, privacy-focused AI Agent platform driven purely by Google Calenda
 ## Status: MVP (M0-M3) implemented
 
 Design baseline: `AgentCal 平台架构设计方案 v4.0.md` in the project root (one level up, next to the v3.0 PDF).
-365 tests, stdlib `unittest`, no network required for the suite.
+434 tests, stdlib `unittest`, no network required for the suite.
 
 Calendar items carry an `ac` marker. Intake accepts `[ac]`, `(ac)`, `ac:`, `ac)`, `【ac】` and similar
 forms, strips it from the task title, and projection rewrites the summary to the canonical `ac: <title>`.
@@ -14,7 +14,14 @@ Agents are split by business role (`marketing`, `security-scan`, `noop`). Publis
 (X, Bluesky, Medium, LinkedIn, Blogger, Telegraph, Hashnode, dev.to, note, Substack) are **outlets** - tools a
 role agent uses, not agents themselves. X and Bluesky publish a thread when the copy separates posts with
 `---`. One task targets exactly one outlet so a retry never republishes a platform that already
-succeeded.
+succeeded. Set `[agents.marketing] primary_outlet = "medium"` to publish that outlet first: sibling
+tasks wait (bounded by `primary_wait_s`) until its URL lands in `artifacts/links/<event>.json`, then
+include it in their copy; the primary is also created first in fan-out order. When a brief asks for
+cover art and no image was attached, one cover is generated via `[llm] image_model` (OpenRouter,
+default `google/gemini-2.5-flash-image`) and cached at `artifacts/covers/<event>-cover.png` so every
+sibling outlet reuses it; `intent.local_media` paths under `artifacts/` are attached too. The shared
+link is never silently dropped for length: X puts it in the first post, other threads in the last,
+and tight captions fall back to a shorter note or trim a trailing sentence.
 
 | Area | State |
 |---|---|
@@ -46,10 +53,31 @@ succeeded.
 | Outlets: Telegraph (HTTP API), Blogger (iframe `execCommand`), Hashnode (GraphQL) | done (Blogger selectors need first-run calibration) |
 | Substack outlet: tiptap editor, subtitle, three-click publish with the subscribe-buttons dialog | done (needs signed-in profile; button labels/URL calibrated via spec) |
 | Copywrite route over an OpenAI-compatible endpoint (`llm.copywrite_*`) | done; endpoint must be configured |
+| `form-outreach` agent: public contact-form discovery, robots/CAPTCHA hard stops, one-copy-per-site ledger | done; **submission is manual by design** |
+| Candidate pool: seeds + local file + logged-in GeminiChat (no paid search API), TTL/daily budget, idempotent runs | done |
+| CDP-rendered fallback for SPA contact forms (read-only evaluate, profile lock, tab closed) | done |
 | Hashnode outlet | implemented; **blocked by provider** - free API retired 2026-05-13, Pro plan required |
 
 Domain allowlists are per agent in `[agents.<name>] domains = [...]`; an agent without that section falls back to
 `[policy].allowed_domains` (empty = deny). `security-scan` and `x-publisher` therefore cannot borrow each other's scope.
+
+`form-outreach` never posts a form. It reads public pages of allow-listed domains (robots.txt and CAPTCHA
+are hard stops), stores the discovered form plus prefilled values under `artifacts/forms/<task>/plan.json`,
+and records proposals in SQLite with `UNIQUE(domain, copy_hash)`, so the same copy is never proposed to the same
+site twice; a domain also gets at most one proposal per `[forms].cooldown_days`. A human submits from the
+packet and records it with `agentcal forms submitted <id>`. Each proposal is also pushed once as a Telegram review card
+(`/forms`, inline buttons 批准/跳过/已提交) so Telegram stays the intervention console; **批准 only marks the
+draft acceptable, it never submits**. `/forms show <id>` displays the copy and prefilled values. CLI and Telegram
+write the same `form_submissions` ledger. Posting promotional copy into contact forms at
+volume is spam (and often a terms-of-service violation), so there is no unattended submit step.
+
+Discovery now runs in two stages. `agentcal forms collect` (also a TTL-gated supervisor phase) refreshes
+`form_candidates` from configured sources: `[forms].seeds`, a local JSON/CSV file, and a single BrowserSkill
+session against the user's logged-in GeminiChat (`scripts/gemini_collect.mjs`). Every suggestion is only an
+unverified domain: `agentcal forms allow <domain>` adds it to `trusted_domains`, and the Calendar-driven
+`Step("collect")` verifies a bounded batch (`verify_per_run`) before anything reaches `plan`. Static HTML is
+tried first; when SPA sites hide their forms, a throwaway CDP tab renders the page and extracts form fields
+without ever filling or submitting. robots.txt and CAPTCHA remain hard stops in both passes.
 
 A browser agent hitting a host it is not allowed to use asks a human once (`blocked_human`, reason
 `new_domain:<host>`); approving writes it to `trusted_domains` **permanently**. Audit and revoke with
@@ -62,6 +90,12 @@ instance can belong to another tool. `playwright install chromium` is only neede
 
 Not implemented / not verified:
 
+- GeminiChat is a human UI driven through the BrowserSkill bridge, not an API: it needs a signed-in
+  Chrome, has no SLA, and its answers are unverified input. Set `gemini_instance_id` when several Chrome
+  instances are connected; otherwise the first `browsersConnected` entry is used.
+- CDP rendering requires Chrome debug on `127.0.0.1:9222` and `playwright`; a missing driver degrades
+  to static HTML discovery and records `renderer_unavailable` instead of failing the run.
+- No search provider other than the local sources above; no automated form submission.
 - `dev` agent: deferred by decision on 2026-11-19; marketing and outlets came first.
 - Multi-account profiles (decision D6: single profile).
 - Live runs against a third-party site: the driver and outlets are exercised through a fake page and a local HTTP stub. Medium's draft-to-publish path, the X thread composer, dev.to's title/body/tags/cover fill and note's draft save were smoke-tested against real signed-in accounts; dev.to and note publish clicks were not re-executed (both publish immediately). X/LinkedIn media file-input selectors remain best-effort.
@@ -102,6 +136,9 @@ cat artifacts/run_*/scan-*.json
 | `approve/deny/retry TASK_ID` | human decisions |
 | `calibrate labels.jsonl --llm` | accuracy per confidence bucket + suggested thresholds |
 | `auth login/status` | Google OAuth (loopback + PKCE); token stored in Keychain |
+| `forms list/show/approve/skip/submitted/suppress` | review discovered contact forms and record human submissions |
+| `forms collect [--force]`, `forms allow <domain>` | refresh candidate domains; trust a suggested domain |
+| `/forms ...` (Telegram) | list proposals, show copy/values, approve/skip/record a human submission |
 
 ## Environment
 
@@ -131,13 +168,14 @@ src/agentcal/
   calendar_client.py poller.py projector.py
   fsm.py scheduler.py executor.py supervisor.py notifier.py telegram.py
   attachments.py                               # Drive files -> run artifacts
+  forms.py                                     # contact-form discovery + one-copy-per-site ledger
   runner/     protocol.py worker.py rpc.py     # subprocess isolation
-  agents/     noop.py security_scan.py marketing.py   # role registry
+  agents/     noop.py security_scan.py marketing.py campaign.py form_outreach.py   # role registry
   agents/outlets/  declarative.py bluesky.py blogger.py telegraph.py hashnode.py devto.py note.py substack.py
   llm/        router.py copywrite.py schemas.py calibrate.py
   browser/    profile.py humanizer.py grounding.py vision.py
   voice.py cli.py
-tests/                                          # 365 tests
+tests/                                          # 434 tests
 docs/adr/                                       # 0001 truth source, 0002 envelope, 0003 CDP
 ```
 

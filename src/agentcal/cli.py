@@ -22,6 +22,7 @@ from .clock import iso, utcnow
 from .config import load
 from .db import connect, migrate
 from .executor import Executor
+from .forms import FormStore
 from .fsm import Fsm, new_id
 from .http import make_client
 from .llm.calibrate import calibrate
@@ -87,10 +88,13 @@ def _runtime(args, *, offline: bool = False, local: bool = False):
         )
     notifier = TelegramNotifier(conn, tg_client, cfg, clock)
     campaign = CampaignService(conn, cfg, clock)
+    forms = FormStore(cfg.core.db_path)
     if channel is not None:
         channel.campaign = campaign
+        channel.forms = forms
     supervisor = Supervisor(
-        conn, cfg, fsm, scheduler, executor, projector, poller, notifier, clock, campaign=campaign
+        conn, cfg, fsm, scheduler, executor, projector, poller, notifier, clock,
+        campaign=campaign, forms=forms,
     )
     return cfg, conn, fsm, supervisor, channel, tg_client
 
@@ -253,6 +257,59 @@ def cmd_campaign(args) -> int:
         print("ok" if ok else "campaign not found")
         return 0 if ok else 1
     print("unknown campaign command", file=sys.stderr)
+    return 2
+
+
+def cmd_forms(args) -> int:
+    """Inspect discovered contact forms and record human-confirmed submissions."""
+    cfg = load(args.config)
+    setup = connect(cfg.core.db_path)
+    migrate(setup)
+    setup.close()
+    conn = connect(cfg.core.db_path)
+    from .forms import FormStore
+
+    store = FormStore(cfg.core.db_path)
+    verb = args.forms_command
+    if verb == "list":
+        rows = store.list_submissions(state=args.state, limit=args.limit)
+        for row in rows:
+            print(
+                f"{row['id']} | {row['state']:<9} | {row['domain']} | "
+                f"{row['form_url'][:70]} | {row['created_at']}"
+            )
+        return 0
+    if verb == "show":
+        row = store.get_submission(args.submission_id)
+        if row is None:
+            print("not found", file=sys.stderr)
+            return 1
+        print(json.dumps(row, ensure_ascii=False, indent=2, default=str))
+        return 0
+    if verb in ("approve", "skip", "submitted"):
+        state = {"approve": "approved", "skip": "skipped", "submitted": "submitted"}[verb]
+        ok = store.mark(args.submission_id, state, args.actor, getattr(args, "note", "") or "")
+        print("ok" if ok else "no matching submission")
+        return 0 if ok else 1
+    if verb == "suppress":
+        store.suppress(args.domain, args.reason)
+        print("suppressed " + args.domain)
+        return 0
+    if verb == "collect":
+        from .candidates import collect_candidates
+
+        report = collect_candidates(
+            conn, cfg, artifacts_dir=cfg.core.artifacts_dir, force=args.force
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+        return 0
+    if verb == "allow":
+        from .policy import trust_domain
+
+        ok = trust_domain(conn, args.domain, "cli", iso(utcnow()))
+        print("trusted " + args.domain if ok else "already trusted")
+        return 0 if ok else 1
+    print("unknown forms command", file=sys.stderr)
     return 2
 
 
@@ -542,6 +599,42 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("campaign_id")
     q.add_argument("--actor", default="cli")
     q.set_defaults(func=cmd_campaign)
+
+    p = sub.add_parser(
+        "forms", help="review discovered contact forms and record manual submissions"
+    )
+    forms_sub = p.add_subparsers(dest="forms_command", required=True)
+    q = forms_sub.add_parser("list")
+    q.add_argument("--state", default=None)
+    q.add_argument("--limit", type=int, default=20)
+    q.set_defaults(func=cmd_forms)
+    q = forms_sub.add_parser("show")
+    q.add_argument("submission_id")
+    q.set_defaults(func=cmd_forms)
+    q = forms_sub.add_parser("approve")
+    q.add_argument("submission_id")
+    q.add_argument("--actor", default="cli")
+    q.set_defaults(func=cmd_forms)
+    q = forms_sub.add_parser("skip")
+    q.add_argument("submission_id")
+    q.add_argument("--note", default="")
+    q.add_argument("--actor", default="cli")
+    q.set_defaults(func=cmd_forms)
+    q = forms_sub.add_parser("submitted")
+    q.add_argument("submission_id")
+    q.add_argument("--note", default="")
+    q.add_argument("--actor", default="cli")
+    q.set_defaults(func=cmd_forms)
+    q = forms_sub.add_parser("suppress")
+    q.add_argument("domain")
+    q.add_argument("--reason", default="manual")
+    q.set_defaults(func=cmd_forms)
+    q = forms_sub.add_parser("collect", help="refresh candidate domains from configured sources")
+    q.add_argument("--force", action="store_true")
+    q.set_defaults(func=cmd_forms)
+    q = forms_sub.add_parser("allow", help="trust a candidate domain for discovery")
+    q.add_argument("domain")
+    q.set_defaults(func=cmd_forms)
     return parser
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from ..runner.protocol import AgentError
 from .campaign import CampaignAgent
+from .form_outreach import FormOutreachAgent
 from .marketing import MarketingAgent
 from .noop import NullAgent
 from .security_scan import SecurityScanAgent
@@ -12,6 +13,7 @@ REGISTRY = {
     "security-scan": SecurityScanAgent,
     "marketing": MarketingAgent,
     "campaign": CampaignAgent,
+    "form-outreach": FormOutreachAgent,
 }
 
 

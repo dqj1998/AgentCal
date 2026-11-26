@@ -124,6 +124,7 @@ class TelegramChannel:
         self.clock = clock
         self.router = router
         self.campaign = None  # set by CLI when campaign planning is enabled
+        self.forms = None  # set by CLI when form-outreach review is enabled
         self.voice = None  # set by CLI when whisper.cpp is configured
         self.offset = self._load_offset()
 
@@ -180,7 +181,7 @@ class TelegramChannel:
         command = command.split("@", 1)[0].lower()
         actor = str(user.get("id"))
         if command == "/start" or command == "/help":
-            self._reply(message, "AgentCal\n/task <文本>\n/status\n/approve <id>\n/deny <id>\n/retry <id>\n/cancel <id>\n/published <id>\n/campaign [list|show|pause|resume]")
+            self._reply(message, "AgentCal\n/task <文本>\n/status\n/approve <id>\n/deny <id>\n/retry <id>\n/cancel <id>\n/published <id>\n/campaign [list|show|pause|resume]\n/forms [list|show|approve|skip|submitted|suppress]")
         elif command == "/status":
             self._reply(message, self._status_text())
         elif command == "/task":
@@ -194,6 +195,8 @@ class TelegramChannel:
             self._reply(message, "已处理" if ok else "没有待审批记录")
         elif command == "/campaign":
             self._reply(message, self._campaign_text(argument.strip()))
+        elif command == "/forms":
+            self._reply(message, self._forms_text(argument.strip(), actor))
         elif command == "/retry":
             task_id = argument.strip()
             ok = self.fsm.retry(task_id, actor)
@@ -232,6 +235,9 @@ class TelegramChannel:
         card, short, action = parts
         if card == "c":
             self._on_campaign_callback(chat, short, action, user)
+            return
+        if card == "f":
+            self._on_form_callback(chat, short, action, user)
             return
         row = self.conn.execute("SELECT task_id FROM tg_callbacks WHERE short_id=?", (short,)).fetchone()
         if row is None:
@@ -284,6 +290,58 @@ class TelegramChannel:
             ok = self.campaign.set_status(campaign_id, "paused" if verb == "pause" else "active", "tg")
             return "已暂停" if ok and verb == "pause" else ("已恢复" if ok else "未找到该 campaign")
         return "\n".join(self.campaign.summary_lines())
+
+    def _forms_text(self, argument: str, actor: str) -> str:
+        if self.forms is None:
+            return "forms 未启用"
+        verb, _, rest = argument.partition(" ")
+        verb = verb.strip().lower()
+        rest = rest.strip()
+        if verb in ("", "list"):
+            return "\n".join(self.forms.summary_lines())
+        if verb == "show":
+            row = self.forms.get_submission(rest)
+            if row is None:
+                return "未找到提案"
+            return (
+                f"{row['id']} | {row['state']} | {row['domain']}\n"
+                f"{row.get('form_url') or ''}\n"
+                f"文案：{str(row.get('copy_text') or '')[:1200]}\n"
+                f"预填值：{str(row.get('values_json') or '')[:1200]}\n"
+                f"Artifact: {row.get('artifact_path') or ''}"
+            )
+        if verb in ("approve", "skip", "submitted"):
+            state = {"approve": "approved", "skip": "skipped", "submitted": "submitted"}[verb]
+            ok = self.forms.mark(rest, state, f"tg:{actor}")
+            return "已记录" if ok else "没有匹配的待处理提案"
+        if verb == "suppress":
+            if not rest:
+                return "用法：/forms suppress <domain>"
+            self.forms.suppress(rest, "telegram")
+            return "已加入抑制名单 " + rest
+        return "用法：/forms [list|show <id>|approve <id>|skip <id>|submitted <id>|suppress <domain>]"
+
+    def _on_form_callback(self, chat: dict, short: str, action: str, user: dict) -> None:
+        if self.forms is None:
+            self._send(chat.get("id"), "forms 未启用")
+            return
+        row = self.conn.execute(
+            "SELECT submission_id FROM tg_form_callbacks WHERE short_id=?", (short,)
+        ).fetchone()
+        if row is None:
+            self._send(chat.get("id"), "回调已过期")
+            return
+        states = {"a": "approved", "s": "skipped", "d": "submitted"}
+        state = states.get(action)
+        if state is None:
+            return
+        ok = self.forms.mark(row["submission_id"], state, f"tg:{user.get('id')}")
+        labels = {
+            "a": "已批准（仍需你本人到表单页提交）",
+            "s": "已跳过",
+            "d": "已记录人工提交",
+        }
+        self._send(chat.get("id"), labels[action] if ok else "该提案已处理")
 
     # ------------------------------------------------------------------ outbound
     def _create_task(self, message: dict, text: str) -> None:

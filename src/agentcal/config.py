@@ -42,6 +42,9 @@ class AgentConfig:
     domains: tuple[str, ...] = ()
     actions: tuple[str, ...] = ()
     outlets: tuple[str, ...] = ()
+    # A marketing primary publishes before its siblings, which then share its
+    # link (e.g. Medium first, so other outlets can link to the published story).
+    primary_outlet: str = ""
 
 
 @dataclass(frozen=True)
@@ -67,6 +70,13 @@ class LlmConfig:
     copywrite_timeout_s: float = 60.0
     copywrite_price_in_per_1k: float = 0.0
     copywrite_price_out_per_1k: float = 0.0
+    # Cover art for a task whose brief asks for one. Empty model disables it.
+    # Defaults to the copywrite endpoint/key so one OpenRouter account covers both.
+    image_base_url: str = ""
+    image_model: str = ""
+    image_key_name: str = "copywrite_key"
+    image_timeout_s: float = 180.0
+    image_size: str = "1024x1024"
 
 
 @dataclass(frozen=True)
@@ -87,6 +97,43 @@ class CampaignConfig:
 
 
 @dataclass(frozen=True)
+class FormsConfig:
+    """Contact-form discovery bounds. Submission itself is always manual."""
+
+    max_items_per_run: int = 5
+    cooldown_days: int = 90
+    max_pages_per_site: int = 3
+    timeout_s: float = 10.0
+    owner_name: str = ""
+    seeds: tuple[str, ...] = ()
+    contact_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CollectConfig:
+    """Candidate collection: several sources, Gemini is only one of them."""
+
+    enabled: bool = False
+    sources: tuple[str, ...] = ("seeds",)
+    file_path: str = ""
+    gemini_prompt: str = (
+        "请用联网检索，列出 12 家做本地优先知识库、MCP 工具或开发者工具的小型软件公司的官网主域名。"
+        "只输出一个 JSON 数组，不要任何解释文字；每项形如 "
+        "{\"domain\": \"example.com\", \"company\": \"名称\", \"source_url\": \"公开页面 URL\"}。"
+        "只列你能在公开页面确认存在的公司；不要编造域名，不要给路径，不要列巨头或聚合站。"
+    )
+    gemini_instance_id: str = ""
+    gemini_ttl_days: int = 7
+    gemini_daily_budget: int = 2
+    gemini_timeout_s: int = 300
+    max_candidates: int = 20
+    verify_per_run: int = 3
+    renderer_enabled: bool = True
+    renderer_wait_ms: int = 2500
+    skill_dir: str = ""
+
+
+@dataclass(frozen=True)
 class AuthConfig:
     client_id: str = ""
     client_secret: str = ""
@@ -101,6 +148,8 @@ class AppConfig:
     llm: LlmConfig = field(default_factory=LlmConfig)
     auth: AuthConfig = field(default_factory=AuthConfig)
     campaign: CampaignConfig = field(default_factory=CampaignConfig)
+    forms: FormsConfig = field(default_factory=FormsConfig)
+    collect: CollectConfig = field(default_factory=CollectConfig)
     agents: dict[str, AgentConfig] = field(default_factory=dict)
     outlets: dict[str, dict] = field(default_factory=dict)
     path: Path | None = None
@@ -134,6 +183,34 @@ def _campaign(raw: dict) -> CampaignConfig:
     return CampaignConfig(**{k: v for k, v in raw.items() if k in allowed})
 
 
+def _collect(raw: dict) -> CollectConfig:
+    allowed = {
+        "enabled", "sources", "file_path", "gemini_prompt", "gemini_instance_id",
+        "gemini_ttl_days", "gemini_daily_budget", "gemini_timeout_s", "max_candidates",
+        "verify_per_run", "renderer_enabled", "renderer_wait_ms", "skill_dir",
+    }
+    values = {key: value for key, value in raw.items() if key in allowed}
+    if "sources" in values:
+        sources = values["sources"]
+        values["sources"] = (sources,) if isinstance(sources, str) else tuple(sources)
+    return CollectConfig(**values)
+
+
+def _forms(raw: dict) -> FormsConfig:
+    allowed = {
+        "max_items_per_run", "cooldown_days", "max_pages_per_site", "timeout_s",
+        "owner_name", "seeds", "contact_paths",
+    }
+    values = {key: value for key, value in raw.items() if key in allowed}
+    if "seeds" in values:
+        seeds = values["seeds"]
+        values["seeds"] = (seeds,) if isinstance(seeds, str) else tuple(seeds)
+    if "contact_paths" in values:
+        paths = values["contact_paths"]
+        values["contact_paths"] = (paths,) if isinstance(paths, str) else tuple(paths)
+    return FormsConfig(**values)
+
+
 def _agents(raw: dict) -> dict[str, AgentConfig]:
     out: dict[str, AgentConfig] = {}
     for name, section in (raw or {}).items():
@@ -141,6 +218,7 @@ def _agents(raw: dict) -> dict[str, AgentConfig]:
             domains=tuple(section.get("domains", ())),
             actions=tuple(section.get("actions", ())),
             outlets=tuple(section.get("outlets", ())),
+            primary_outlet=str(section.get("primary_outlet", "") or ""),
         )
     return out
 
@@ -156,6 +234,8 @@ def load(path: str | Path) -> AppConfig:
         llm=LlmConfig(**raw.get("llm", {})),
         auth=AuthConfig(**raw.get("auth", {})),
         campaign=_campaign(raw.get("campaign", {})),
+        forms=_forms(raw.get("forms", {})),
+        collect=_collect((raw.get("forms") or {}).get("collect", {})),
         agents=_agents(raw.get("agents", {})),
         outlets={name: dict(section) for name, section in (raw.get("outlets") or {}).items()},
         path=p,
