@@ -72,6 +72,35 @@ class LlmRouter:
             self.base_url = self.base_url[: -len("/v1")]
 
     # ------------------------------------------------------------------ public
+    def generate(
+        self,
+        messages: list[dict],
+        schema: dict,
+        *,
+        route: str = "self_heal_fix",
+        model: str | None = None,
+        repair: int = 1,
+    ) -> tuple[dict, float]:
+        """One schema-constrained answer with a single repair attempt.
+
+        Unlike `classify`, this is a single vote: a code patch is deterministic
+        work, not a classification where self-consistency votes help.
+        """
+        current = list(messages)
+        reason = "unknown"
+        for _ in range(max(repair, 0) + 1):
+            obj, confidence = self._chat(model or self.cfg.llm.model_slm, current, schema, route)
+            ok, reason = validate(obj, schema)
+            if ok:
+                return obj, confidence
+            current = current + [
+                {
+                    "role": "user",
+                    "content": f"输出不符合 schema（{reason}）。请严格按 format 重新输出 JSON。",
+                }
+            ]
+        raise LlmUnavailable(f"schema_rejected:{reason}")
+
     def classify(self, text: str, now=None) -> Classification:
         question = {"role": "user", "content": json.dumps({"text": text[:2000]}, ensure_ascii=False)}
         is_task, conf_a = self._ask(
@@ -108,7 +137,7 @@ class LlmRouter:
         return Classification(True, route, {}, confidence, "router")
 
     # ----------------------------------------------------------------- internals
-    def _chat(self, model: str, messages: list[dict], schema: dict) -> tuple[dict, float]:
+    def _chat(self, model: str, messages: list[dict], schema: dict, route: str = "task_route") -> tuple[dict, float]:
         payload = {
             "model": model,
             "messages": messages,
@@ -135,13 +164,13 @@ class LlmRouter:
                 confidence = min(2.718281828 ** float(item["logprob"]) for item in logprobs)
             except (KeyError, TypeError, ValueError):
                 confidence = 1.0
-        self._record(model, data)
+        self._record(model, data, route)
         return obj, confidence
 
     def _ask(self, model: str, messages, schema, pick, route: str):
         votes, best_obj, best_conf = [], {}, 0.0
         for _ in range(self.samples):
-            obj, conf = self._chat(model, messages, schema)
+            obj, conf = self._chat(model, messages, schema, route)
             ok, reason = validate(obj, schema)
             if not ok:
                 log.info("%s schema rejected: %s", route, reason)
@@ -157,7 +186,7 @@ class LlmRouter:
         agreement = votes.count(winner) / len(votes)
         return winner, min(agreement, best_conf) if best_conf else agreement
 
-    def _record(self, model: str, data: dict) -> None:
+    def _record(self, model: str, data: dict, route: str = "task_route") -> None:
         if self.conn is None or self.clock is None:
             return
         prompt_tokens = int(data.get("prompt_eval_count", 0) or 0)
@@ -172,7 +201,7 @@ class LlmRouter:
             (
                 uuid.uuid4().hex[:16],
                 None,
-                "task_route",
+                route,
                 model,
                 prompt_tokens,
                 completion_tokens,

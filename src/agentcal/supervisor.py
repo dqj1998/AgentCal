@@ -26,6 +26,8 @@ class TickReport:
     notified: int = 0
     campaign: dict = field(default_factory=dict)
     forms: dict = field(default_factory=dict)
+    prospects: dict = field(default_factory=dict)
+    selfheal: dict = field(default_factory=dict)
 
 
 class Supervisor:
@@ -42,6 +44,8 @@ class Supervisor:
         clock=utcnow,
         campaign=None,
         forms=None,
+        prospects=None,
+        selfheal=None,
     ):
         self.conn = conn
         self.cfg = cfg
@@ -53,6 +57,8 @@ class Supervisor:
         self.notifier = notifier
         self.campaign = campaign
         self.forms = forms
+        self.prospects = prospects
+        self.selfheal = selfheal
         self.clock = clock
 
     def tick_once(self) -> TickReport:
@@ -72,6 +78,10 @@ class Supervisor:
             report.campaign = self._campaign_tick()
         if self.forms is not None:
             report.forms = self._forms_tick()
+        if self.prospects is not None:
+            report.prospects = self._prospects_tick()
+        if self.selfheal is not None and getattr(self.cfg, "self_heal", None) and self.cfg.self_heal.enabled:
+            report.selfheal = self.selfheal.tick()
         report.projected = self.projector.flush()
         if self.notifier is not None:
             report.notified = self.notifier.flush()
@@ -109,6 +119,27 @@ class Supervisor:
         if sent:
             self.forms.mark_notified(sent)
         report.update({"pending": len(pending), "notified": len(sent)})
+        return report
+
+    def _prospects_tick(self) -> dict:
+        """Refresh candidate questions when the collection phase is enabled."""
+        cfg = getattr(self.cfg, "prospects", None)
+        if cfg is None:
+            return {"skipped": "not_configured"}
+        if not (cfg.collect or {}).get("enabled", False):
+            return {"skipped": "disabled"}
+        from .prospect_collect import collect_prospects
+        from .prospects import load_product
+
+        report: dict = {}
+        for product_id in cfg.products:
+            try:
+                product = load_product(cfg.products_dir, product_id)
+            except (OSError, ValueError):
+                product = None
+            report[product_id] = collect_prospects(
+                self.conn, self.cfg, product_id, product=product
+            )
         return report
 
     def run_forever(self) -> None:

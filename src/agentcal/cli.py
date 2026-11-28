@@ -32,6 +32,7 @@ from .poller import CalendarPoller
 from .projector import CalendarProjector
 from .runner.rpc import LocalRunner, WorkerRunner
 from .scheduler import Scheduler
+from .selfheal import LlmProposalProvider, SelfHealAgent
 from .supervisor import Supervisor
 from .telegram import TelegramChannel, TelegramClient
 from .vault import Vault
@@ -89,12 +90,29 @@ def _runtime(args, *, offline: bool = False, local: bool = False):
     notifier = TelegramNotifier(conn, tg_client, cfg, clock)
     campaign = CampaignService(conn, cfg, clock)
     forms = FormStore(cfg.core.db_path)
+    from .prospects import ProspectStore
+
+    prospects = ProspectStore(cfg.core.db_path)
     if channel is not None:
         channel.campaign = campaign
         channel.forms = forms
+        channel.prospects = prospects
+    selfheal = None
+    if cfg.self_heal.enabled and router is not None:
+        selfheal = SelfHealAgent(
+            conn,
+            cfg,
+            fsm,
+            clock,
+            provider=LlmProposalProvider(router),
+            notifier=notifier,
+            repo_root=(cfg.path.parent if cfg.path else None),
+        )
+        if channel is not None:
+            channel.selfheal = selfheal
     supervisor = Supervisor(
         conn, cfg, fsm, scheduler, executor, projector, poller, notifier, clock,
-        campaign=campaign, forms=forms,
+        campaign=campaign, forms=forms, prospects=prospects, selfheal=selfheal,
     )
     return cfg, conn, fsm, supervisor, channel, tg_client
 
@@ -199,6 +217,7 @@ def cmd_add_task(args) -> int:
                         "targets": args.target or [],
                         "outlet": outlet,
                         "language": args.language,
+                        "prospect": getattr(args, "prospect", None),
                     }
                 ),
                 agent,
@@ -310,6 +329,53 @@ def cmd_forms(args) -> int:
         print("trusted " + args.domain if ok else "already trusted")
         return 0 if ok else 1
     print("unknown forms command", file=sys.stderr)
+    return 2
+
+
+def cmd_prospects(args) -> int:
+    """Review discovered questions and refresh the candidate pool."""
+    cfg = load(args.config)
+    setup = connect(cfg.core.db_path)
+    migrate(setup)
+    setup.close()
+    from .prospect_collect import collect_prospects
+    from .prospects import ProspectStore, load_product
+
+    store = ProspectStore(cfg.core.db_path)
+    verb = args.prospects_command
+    if verb == "list":
+        rows = store.list(state=args.state, product_id=args.product, limit=args.limit)
+        for row in rows:
+            print(
+                f"{row['id']} | {row['state']:<9} | {row['product_id']} | {row['domain']} | "
+                f"{str(row['url'])[:70]} | {row['created_at']}"
+            )
+        return 0
+    if verb == "show":
+        row = store.get(args.candidate_id)
+        if row is None:
+            print("not found", file=sys.stderr)
+            return 1
+        print(json.dumps(row, ensure_ascii=False, indent=2, default=str))
+        return 0
+    if verb == "skip":
+        ok = store.suppress(args.candidate_id)
+        print("ok" if ok else "no matching candidate")
+        return 0 if ok else 1
+    if verb == "collect":
+        conn = connect(cfg.core.db_path)
+        try:
+            product = None
+            try:
+                product = load_product(cfg.prospects.products_dir, args.product)
+            except (OSError, ValueError):
+                pass
+            report = collect_prospects(conn, cfg, args.product, product=product, force=args.force)
+        finally:
+            conn.close()
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+        return 0
+    print("unknown prospects command", file=sys.stderr)
     return 2
 
 
@@ -492,6 +558,57 @@ def cmd_project(args) -> int:
     return 0 if ok else 1
 
 
+def _selfheal_runtime(args):
+    """Manual repair console: no calendar/network intake, only LLM + Telegram."""
+    cfg = load(args.config)
+    conn = connect(cfg.core.db_path)
+    migrate(conn)
+    clock = utcnow
+    fsm = Fsm(conn, cfg, clock)
+    router = _build_router(args, cfg, conn, clock)
+    token = secrets.get_text("telegram_token")
+    tg_client = TelegramClient(make_client(), token) if token else None
+    notifier = TelegramNotifier(conn, tg_client, cfg, clock)
+    agent = SelfHealAgent(
+        conn,
+        cfg,
+        fsm,
+        clock,
+        provider=(LlmProposalProvider(router) if router is not None else None),
+        notifier=notifier,
+        repo_root=(cfg.path.parent if cfg.path else None),
+    )
+    return conn, agent
+
+
+def cmd_selfheal(args) -> int:
+    _conn, agent = _selfheal_runtime(args)
+    verb = args.selfheal_command
+    if verb == "list":
+        for row in agent.list_rows(args.limit):
+            print(
+                f"{row['id']} | {row['state']} | {row['target_agent']} | "
+                f"{row['error_class']} | {str(row['diagnosis'])[:70]}"
+            )
+        return 0
+    if verb == "show":
+        row = agent.row(args.heal_id)
+        if row is None:
+            print("not found", file=sys.stderr)
+            return 1
+        print(json.dumps(dict(row), ensure_ascii=False, indent=2, default=str))
+        return 0
+    if verb == "run":
+        print(json.dumps(agent.tick(limit=args.limit), ensure_ascii=False))
+        return 0
+    if verb == "decide":
+        ok = agent.decide(args.heal_id, args.decision, args.actor, args.instruction or "")
+        print("ok" if ok else "state_transition_rejected")
+        return 0 if ok else 1
+    print("unknown selfheal command", file=sys.stderr)
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser("agentcal")
     parser.add_argument("--config", default="config/agentcal.toml")
@@ -509,6 +626,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--due", default=None)
     p.add_argument("--actor", default="cli")
     p.add_argument("--language", default=None, help="override the outlet's default copy language")
+    p.add_argument("--prospect", default=None, help="product id for agent=prospect-reply")
     p.set_defaults(func=cmd_add_task)
 
     p = sub.add_parser("tick", help="run one tick")
@@ -635,6 +753,48 @@ def build_parser() -> argparse.ArgumentParser:
     q = forms_sub.add_parser("allow", help="trust a candidate domain for discovery")
     q.add_argument("domain")
     q.set_defaults(func=cmd_forms)
+
+    p = sub.add_parser("selfheal", help="inspect and decide automated failure repairs")
+    heal_sub = p.add_subparsers(dest="selfheal_command", required=True)
+    q = heal_sub.add_parser("list")
+    q.add_argument("--limit", type=int, default=20)
+    q.add_argument("--llm", action="store_true")
+    q.set_defaults(func=cmd_selfheal)
+    q = heal_sub.add_parser("show")
+    q.add_argument("heal_id")
+    q.add_argument("--llm", action="store_true")
+    q.set_defaults(func=cmd_selfheal)
+    q = heal_sub.add_parser("run", help="diagnose one new failure group")
+    q.add_argument("--limit", type=int, default=1)
+    q.add_argument("--llm", action="store_true")
+    q.set_defaults(func=cmd_selfheal)
+    q = heal_sub.add_parser("decide", help="a=commit+reschedule, b=commit only, c=instruction")
+    q.add_argument("heal_id")
+    q.add_argument("decision", choices=["a", "b", "c"])
+    q.add_argument("--instruction", default="")
+    q.add_argument("--actor", default="cli")
+    q.add_argument("--llm", action="store_true")
+    q.set_defaults(func=cmd_selfheal)
+
+    p = sub.add_parser(
+        "prospects", help="review discovered public questions and draft replies"
+    )
+    prospects_sub = p.add_subparsers(dest="prospects_command", required=True)
+    q = prospects_sub.add_parser("list")
+    q.add_argument("--state", default=None)
+    q.add_argument("--product", default=None)
+    q.add_argument("--limit", type=int, default=20)
+    q.set_defaults(func=cmd_prospects)
+    q = prospects_sub.add_parser("show")
+    q.add_argument("candidate_id")
+    q.set_defaults(func=cmd_prospects)
+    q = prospects_sub.add_parser("skip", help="permanently suppress one thread")
+    q.add_argument("candidate_id")
+    q.set_defaults(func=cmd_prospects)
+    q = prospects_sub.add_parser("collect", help="refresh candidate URLs from configured sources")
+    q.add_argument("product")
+    q.add_argument("--force", action="store_true")
+    q.set_defaults(func=cmd_prospects)
     return parser
 
 

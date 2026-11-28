@@ -5,7 +5,7 @@ A local-first, privacy-focused AI Agent platform driven purely by Google Calenda
 ## Status: MVP (M0-M3) implemented
 
 Design baseline: `AgentCal 平台架构设计方案 v4.0.md` in the project root (one level up, next to the v3.0 PDF).
-434 tests, stdlib `unittest`, no network required for the suite.
+496 tests, stdlib `unittest`, no network required for the suite.
 
 Calendar items carry an `ac` marker. Intake accepts `[ac]`, `(ac)`, `ac:`, `ac)`, `【ac】` and similar
 forms, strips it from the task title, and projection rewrites the summary to the canonical `ac: <title>`.
@@ -22,6 +22,32 @@ default `google/gemini-2.5-flash-image`) and cached at `artifacts/covers/<event>
 sibling outlet reuses it; `intent.local_media` paths under `artifacts/` are attached too. The shared
 link is never silently dropped for length: X puts it in the first post, other threads in the last,
 and tight captions fall back to a shorter note or trim a trailing sentence.
+
+## Failure self-healing (opt-in)
+
+Failed and `blocked_human` tasks are watched by `SelfHealAgent` on every supervisor tick
+when `[self-heal] enabled = true` (the default) and an LLM router is configured
+(`AGENTCAL_LLM_BASE` or `serve --llm`). Sibling outlet failures sharing one root cause are
+collapsed into one diagnosis. The LLM returns a schema-constrained, exact search/replace
+patch plus regression tests. The patch is applied atomically, `py_compile` and targeted
+unittest modules must pass, and anything that fails is rolled back. Nothing is committed
+without an operator decision:
+
+| Telegram button | Effect |
+|---|---|
+| A 提交并重跑 | `git add` + `git commit` the named files, then `Fsm.retry_at(task, suggested_at)` |
+| B 只提交 | commit only, task schedule untouched |
+| C 我的指示 | reply with free text (or `/heal <id> <指示>`); the earlier patch is reverted and the LLM re-runs with your direction |
+
+If no safe patch can be produced, Telegram receives a detailed failure report and a
+「调整方向」button; a free-text reply restarts diagnosis with the new direction.
+A passing patch stays on disk **uncommitted** until you press A or B; C reverts it first.
+Workers are separate short-lived processes, so a committed patch is picked up by the
+next run without restarting the supervisor.
+Only `src/agentcal/agents/**.py`, `config/playbooks/**`, `config/products/**` and
+`tests/test_selfheal_*.py` are writable. `config/agentcal.toml`, credentials and
+migrations are never eligible. No `git push` is performed. See
+`docs/plans/2026-11-29-self-healing-agent.md`.
 
 | Area | State |
 |---|---|
@@ -57,6 +83,7 @@ and tight captions fall back to a shorter note or trim a trailing sentence.
 | Candidate pool: seeds + local file + logged-in GeminiChat (no paid search API), TTL/daily budget, idempotent runs | done |
 | CDP-rendered fallback for SPA contact forms (read-only evaluate, profile lock, tab closed) | done |
 | Hashnode outlet | implemented; **blocked by provider** - free API retired 2026-05-13, Pro plan required |
+| `comment-reply` agent: browser comment collection, drafted replies, human gate, then post | done; **selectors are initial values needing live calibration** |
 
 Domain allowlists are per agent in `[agents.<name>] domains = [...]`; an agent without that section falls back to
 `[policy].allowed_domains` (empty = deny). `security-scan` and `x-publisher` therefore cannot borrow each other's scope.
@@ -70,6 +97,48 @@ packet and records it with `agentcal forms submitted <id>`. Each proposal is als
 draft acceptable, it never submits**. `/forms show <id>` displays the copy and prefilled values. CLI and Telegram
 write the same `form_submissions` ledger. Posting promotional copy into contact forms at
 volume is spam (and often a terms-of-service violation), so there is no unattended submit step.
+
+`comment-reply` is a separate role agent (`[comment-reply].platforms.*` declares URL + CSS selectors).
+Medium uses the `medium-reply` strategy instead of hashed CSS classes: it finds the `<pre>` body beside
+each `Reply` button, hashes the visible text as a stable comment id, expands the responses panel via
+`expand_selector`, and targets the single enabled `ResponseRespondButton` when replying. Blogger and
+Bluesky still use generic selectors and need calibration (Bluesky needs a clean post URL, the first
+link artifact is a home-page placeholder).
+It collects comments from the public article URLs in `artifacts/links/*.json` (or `intent.article_urls`),
+writes one `comments-<platform>.json` per platform plus `artifacts/comment-reply/<task>/drafts.json`
+plus a readable `review.md`, then **blocks the task** (`human_required`) until a human approves; only
+after the gate passes does a `publish` step post replies, and `posted.json` keeps replays from sending
+twice. Review with `/comments list` and `/comments show <task_id>`, then approve with
+`/approve <task_id>` (the blocked Telegram card also has a 批准 button; the resumed run restarts within
+about 90 seconds). It shares the Chrome profile lock with `marketing`, so publishing and replying can
+never race. `auto_approve = true` is an explicit opt-in; the default is always draft + approval.
+
+`prospect-reply` is a separate role agent for **external** question discovery (plan:
+`docs/plans/2026-11-28-prospect-reply-agent.md`). M1 has **no publish step**: it reads the
+`reply_candidates` pool, qualifies each URL by intent/relevance, drafts an answer-first reply that
+only cites facts from `config/products/<id>.claims.md`, and blocks for human approval. A product
+mention must carry the configured disclosure sentence and at least one claim id; the gate writes
+`artifacts/prospect-reply/<task>/drafts.json` + `review.md`. Refresh the pool with
+`agentcal prospects collect <product>` (seeds / local file / logged-in GeminiChat, TTL + daily
+budget via `source_runs`), review with `/prospects list|show <task_id>|skip <候选id>` in Telegram,
+and one thread is stored at most once per product (`UNIQUE(product, domain, thread_id)`). The
+Gemini source is budgeted and idempotent; M2 will add a gated publish step for calibrated platforms.
+
+CDP mode needs a Chrome that actually listens on `[browser].cdp_endpoint` (default `127.0.0.1:9222`).
+A normal Chrome connected through the BrowserSkill extension does **not** expose a CDP port. Start a
+separate, isolated Chrome for AgentCal so it never disturbs the extension-connected one (or another
+OpenCode):
+
+```bash
+open -na "Google Chrome" --args \
+  --user-data-dir="$HOME/.agentcal-chrome-cdp" \
+  --remote-debugging-port=9222 --no-first-run --no-default-browser-check
+curl -s http://127.0.0.1:9222/json/version   # should print a Browser version
+```
+
+That profile starts unauthenticated: log into Medium/Blogger there once before the first run.
+Chrome >= 136 refuses remote debugging on the default user-data-dir, so the separate directory is
+required, not optional.
 
 Discovery now runs in two stages. `agentcal forms collect` (also a TTL-gated supervisor phase) refreshes
 `form_candidates` from configured sources: `[forms].seeds`, a local JSON/CSV file, and a single BrowserSkill
@@ -139,6 +208,10 @@ cat artifacts/run_*/scan-*.json
 | `forms list/show/approve/skip/submitted/suppress` | review discovered contact forms and record human submissions |
 | `forms collect [--force]`, `forms allow <domain>` | refresh candidate domains; trust a suggested domain |
 | `/forms ...` (Telegram) | list proposals, show copy/values, approve/skip/record a human submission |
+| `selfheal list/show [--llm]` | inspect repair ledger rows |
+| `selfheal run [--limit N] [--llm]` | diagnose one new failure group manually |
+| `selfheal decide <id> a\|b\|c [--instruction TEXT] [--llm]` | approve commit/reschedule or give a new direction |
+| `/heal [list\|<id> <指示>]` (Telegram) | review repairs or steer a failed/awaiting one |
 
 ## Environment
 
@@ -170,12 +243,13 @@ src/agentcal/
   attachments.py                               # Drive files -> run artifacts
   forms.py                                     # contact-form discovery + one-copy-per-site ledger
   runner/     protocol.py worker.py rpc.py     # subprocess isolation
-  agents/     noop.py security_scan.py marketing.py campaign.py form_outreach.py   # role registry
+  agents/     noop.py security_scan.py marketing.py campaign.py form_outreach.py comment_reply.py  # role registry
   agents/outlets/  declarative.py bluesky.py blogger.py telegraph.py hashnode.py devto.py note.py substack.py
   llm/        router.py copywrite.py schemas.py calibrate.py
   browser/    profile.py humanizer.py grounding.py vision.py
+  selfheal.py                                  # failure monitor -> LLM patch -> tests -> A/B/C
   voice.py cli.py
-tests/                                          # 434 tests
+tests/                                          # 496 tests
 docs/adr/                                       # 0001 truth source, 0002 envelope, 0003 CDP
 ```
 

@@ -153,7 +153,12 @@ class Executor:
     def _needs_profile(self, task: sqlite3.Row) -> bool:
         from .agents.outlets import outlet_needs_profile
 
-        if (task["agent"] or "") != "marketing":
+        agent = task["agent"] or ""
+        if agent == "comment-reply":
+            # Comment collection/replies always drive the signed-in Chrome; serialise
+            # with publishing tasks so the two never fight over the shared profile.
+            return True
+        if agent != "marketing":
             return False
         return outlet_needs_profile(task["outlet"] or "")
 
@@ -277,6 +282,8 @@ class Executor:
                 "db_path": self.cfg.core.db_path,
                 "campaign": asdict(self.cfg.campaign),
                 "collect": asdict(self.cfg.collect),
+                "prospects": asdict(self.cfg.prospects),
+                "comment_reply": asdict(self.cfg.comment_reply),
                 "browser": {
                     "mode": self.cfg.browser.mode,
                     "cdp_endpoint": self.cfg.browser.cdp_endpoint,

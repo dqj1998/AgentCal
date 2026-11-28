@@ -330,6 +330,40 @@ class Fsm:
             self._enqueue_projection(task_id, now_s)
         return True
 
+    def retry_at(self, task_id: str, when_s: str, actor: str = "selfheal") -> bool:
+        """Human-approved retry at a chosen time, in one transaction.
+
+        Used by the failure monitor after a verified patch is committed: the
+        attempt budget resets and the task does not become runnable before
+        `when_s`. Returns False for an unknown task or an invalid timestamp.
+        """
+        try:
+            parse_iso(when_s)
+        except (TypeError, ValueError):
+            return False
+        now_s = iso(self._now())
+        with tx(self.conn):
+            row = self.conn.execute("SELECT state FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if row is None or row["state"] not in ("failed", "canceled", "blocked_human"):
+                return False
+            self.conn.execute(
+                "UPDATE approvals SET decision='canceled', decided_by=?, decided_at=? "
+                "WHERE task_id=? AND decision IS NULL",
+                (actor, now_s, task_id),
+            )
+            self.conn.execute(
+                "UPDATE runs SET state='failed', ended_at=?, exit_reason='retry_requested' "
+                "WHERE task_id=? AND state IN ('blocked','running','leased')",
+                (now_s, task_id),
+            )
+            self.conn.execute(
+                "UPDATE tasks SET state='pending', attempt=0, not_before=?, due_at=?, updated_at=? "
+                "WHERE id=?",
+                (when_s, when_s, now_s, task_id),
+            )
+            self._enqueue_projection(task_id, now_s)
+        return True
+
     def defer(self, run_id: str, until_s: str, reason: str = "deferred") -> bool:
         """A time-based refusal: requeue the same task for `until_s`, no human needed.
 
