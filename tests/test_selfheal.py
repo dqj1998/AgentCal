@@ -289,9 +289,53 @@ class SelfHealTest(unittest.TestCase):
         self.assertEqual(third["detected"], 1)
         self.assertEqual(third["skipped"], 0)
 
+    def test_stale_proposing_row_is_expired_then_retried(self):
+        self._failed("tsk_fail")
+        signature = failure_signature("marketing", "human_required", "generate", "no_source_text")
+        self.conn.execute(
+            """INSERT INTO self_heal_runs(
+                 id, signature, attempt_no, task_ids, target_agent, outlets, error_class,
+                 detail, step_kind, state, created_at, updated_at)
+               VALUES(?,?,1,?,?,?,?,?,?,'proposing',?,?)""",
+            (
+                "heal_stale",
+                signature,
+                '["tsk_fail"]',
+                "marketing",
+                '["medium"]',
+                "human_required",
+                "no_source_text",
+                "generate",
+                "2026-01-01T08:00:00Z",
+                "2026-01-01T08:00:00Z",
+            ),
+        )
+        report = self.agent.tick(limit=1)
+        self.assertEqual(report["expired"], 1)
+        self.assertEqual(report["ready"], 1)
+        stale = self.agent.row("heal_stale")
+        self.assertEqual(stale["state"], "interrupted")
+        self.assertEqual(stale["error"], "diagnosis_interrupted")
+
+    def test_tick_reaches_second_group_when_newest_is_active(self):
+        self._failed("tsk_new", error="policy:empty_text")
+        self._failed("tsk_old", error="human_required:no_source_text")
+        first = self.agent.tick(limit=1)
+        self.assertEqual(first["proposed"], 1)
+        # The next diagnosis sees the already-patched file, so the fake LLM
+        # must propose a patch against the new contents (as a real LLM would).
+        self.provider.proposal = self._proposal(find=REPLACE, replace="return 'both'")
+        second = self.agent.tick(limit=1)
+        self.assertEqual(second["proposed"], 1)
+        classes = {row["error_class"] for row in self.agent.list_rows(10)}
+        self.assertEqual(classes, {"policy", "human_required"})
+
     def test_inert_without_provider(self):
         self.agent.provider = None
-        self.assertEqual(self.agent.tick(), {"detected": 0, "proposed": 0, "ready": 0, "failed": 0, "skipped": -1})
+        self.assertEqual(
+            self.agent.tick(),
+            {"detected": 0, "proposed": 0, "ready": 0, "failed": 0, "skipped": -1, "expired": 0},
+        )
 
     # ------------------------------------------------------------- decisions
     def test_choice_a_commits_and_reschedules_tasks(self):

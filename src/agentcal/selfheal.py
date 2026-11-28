@@ -32,6 +32,9 @@ log = logging.getLogger(__name__)
 ACTIVE_STATES = frozenset({"proposing", "ready", "await_instruction", "revising"})
 COOLDOWN_STATES = frozenset({"committed", "scheduled", "failed", "canceled", "superseded"})
 FAILED_STATES = frozenset({"failed", "blocked_human"})
+# A process killed mid-LLM-call leaves a `proposing` row behind. After this long
+# it is evidence of an interrupted diagnosis, not an active one.
+STALE_ACTIVE_MINUTES = 15
 
 _PROPOSAL_SCHEMA = {
     "type": "object",
@@ -344,6 +347,8 @@ class SelfHealAgent:
         if row is None:
             return False
         if row["state"] in ACTIVE_STATES:
+            if row["state"] in ("proposing", "revising") and self._is_stale(row):
+                return False
             return True
         if row["state"] in COOLDOWN_STATES:
             try:
@@ -353,6 +358,33 @@ class SelfHealAgent:
             except (TypeError, ValueError):
                 return True
         return False
+
+    def _is_stale(self, row) -> bool:
+        try:
+            return parse_iso(row["updated_at"]) < self.clock() - timedelta(
+                minutes=STALE_ACTIVE_MINUTES
+            )
+        except (TypeError, ValueError):
+            return False
+
+    def expire_stale(self) -> int:
+        """Turn interrupted diagnoses into terminal rows so their signature is reusable."""
+        cutoff = iso(self.clock() - timedelta(minutes=STALE_ACTIVE_MINUTES))
+        rows = self.conn.execute(
+            "SELECT id FROM self_heal_runs WHERE state IN ('proposing','revising') "
+            "AND updated_at<=?",
+            (cutoff,),
+        ).fetchall()
+        for row in rows:
+            # Keep the old timestamp: bumping it would put the signature into
+            # cooldown and starve the retry this expiry is meant to unlock.
+            with tx(self.conn):
+                self.conn.execute(
+                    "UPDATE self_heal_runs SET state='interrupted', error='diagnosis_interrupted' "
+                    "WHERE id=?",
+                    (row["id"],),
+                )
+        return len(rows)
 
     def _candidate_files(self, group: FailureGroup) -> list[str]:
         candidates: list[str] = []
@@ -404,7 +436,9 @@ class SelfHealAgent:
         }
 
     # --------------------------------------------------------------- validation
-    def _validate(self, proposal: dict, _context: dict | None = None) -> ValidatedProposal:
+    def _validate(
+        self, proposal: dict, _context: dict | None = None, heal_id: str = ""
+    ) -> ValidatedProposal:
         if not isinstance(proposal, dict):
             raise HealError("proposal_not_object")
         target = _safe_relative(str(proposal.get("target_file", "")))
@@ -442,6 +476,16 @@ class SelfHealAgent:
                 ast.parse(content)
             except SyntaxError as exc:
                 raise HealError(f"test_syntax:{exc.lineno}") from exc
+            if (self.repo_root / rel).exists() and heal_id:
+                # Two distinct fixes in one repo must not fight over a test file.
+                stem = rel[:-3]
+                suffix = heal_id.replace("heal_", "")[:8]
+                candidate = f"{stem}_{suffix}.py"
+                counter = 1
+                while (self.repo_root / candidate).exists():
+                    candidate = f"{stem}_{suffix}_{counter}.py"
+                    counter += 1
+                rel = candidate
             if rel in tests:
                 raise HealError("duplicate_test_path")
             tests[rel] = content
@@ -641,17 +685,24 @@ class SelfHealAgent:
 
     # -------------------------------------------------------------------- flows
     def tick(self, limit: int | None = None) -> dict:
-        report = {"detected": 0, "proposed": 0, "ready": 0, "failed": 0, "skipped": 0}
+        report = {"detected": 0, "proposed": 0, "ready": 0, "failed": 0, "skipped": 0, "expired": 0}
         if self.provider is None:
             report["skipped"] = -1
             return report
         limit = limit if limit is not None else self.cfg.self_heal.max_per_tick
-        for group in self.detect_failures(limit=max(limit, 1)):
+        report["expired"] = self.expire_stale()
+        handled = 0
+        # Fetch more groups than the per-tick budget: the newest group may be in
+        # cooldown while an older failure still needs a repair.
+        for group in self.detect_failures(limit=max(limit * 8, 16)):
+            if handled >= limit:
+                break
             report["detected"] += 1
             if self._already_handled(group.signature):
                 report["skipped"] += 1
                 continue
             row = self.propose(group)
+            handled += 1
             report["proposed" if row["state"] == "ready" else "failed"] += 1
             if row["state"] == "ready":
                 report["ready"] += 1
@@ -663,7 +714,7 @@ class SelfHealAgent:
         validated: ValidatedProposal | None = None
         try:
             context = self._context(group, instruction)
-            validated = self._validate(self.provider.propose(context), context)
+            validated = self._validate(self.provider.propose(context), context, heal_id)
             patch = self._apply(validated, heal_id)
             runner = self.tests or SubprocessTestRunner(self.repo_root, self.cfg)
             result = runner.run(list(patch.changed), list(patch.created))
