@@ -47,6 +47,41 @@ class TelegramNotifier:
             )
         return True
 
+    def selfheal_report(self, heal_id: str, text: str, *, failure: bool = False) -> bool:
+        """Detailed repair report with the three operator choices (A/B/C)."""
+        if self.client is None:
+            return False
+        chat = next(iter(self.cfg.policy.allowed_chats), None)
+        if chat is None:
+            return False
+        with tx(self.conn):
+            self.conn.execute(
+                "INSERT OR REPLACE INTO tg_selfheal_callbacks(short_id, heal_id, created_at) VALUES(?,?,?)",
+                (short_id(heal_id), heal_id, iso(self.clock())),
+            )
+        if failure:
+            keyboard = {
+                "inline_keyboard": [
+                    [{"text": "调整方向", "callback_data": callback_data("h", heal_id, "c")}]
+                ]
+            }
+        else:
+            keyboard = {
+                "inline_keyboard": [
+                    [
+                        {"text": "A 提交并重跑", "callback_data": callback_data("h", heal_id, "a")},
+                        {"text": "B 只提交", "callback_data": callback_data("h", heal_id, "b")},
+                    ],
+                    [{"text": "C 我的指示", "callback_data": callback_data("h", heal_id, "c")}],
+                ]
+            }
+        try:
+            self.client.send_message(chat, text, keyboard=keyboard)
+        except TelegramError as exc:
+            log.warning("selfheal report failed: %s", exc)
+            return False
+        return True
+
     def campaign_summary(self, rows) -> list[str]:
         """One card listing proposed campaign requests; returns the request ids actually sent."""
         if self.client is None or not rows:
@@ -187,7 +222,9 @@ class TelegramNotifier:
             if reason:
                 lines.append(f"reason: {reason[:400]}")
             self._register_callback(task["id"])
-            if reason.startswith("new_domain:"):
+            if reason.startswith("new_domain:") or reason.startswith("comment_reply"):
+                # These refusals are yes/no approvals; a resumed run can replay its
+                # idempotent steps, so offer the action that actually unblocks it.
                 first = {"text": "批准", "callback_data": callback_data("q", task["id"], "a")}
             else:
                 # Nothing can resume a dead worker, so offer the action that really works.

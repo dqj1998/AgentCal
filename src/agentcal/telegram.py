@@ -5,8 +5,10 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 from datetime import timedelta
+from pathlib import Path
 
 import httpx
 
@@ -125,7 +127,9 @@ class TelegramChannel:
         self.router = router
         self.campaign = None  # set by CLI when campaign planning is enabled
         self.forms = None  # set by CLI when form-outreach review is enabled
+        self.prospects = None  # set by CLI when prospect-reply review is enabled
         self.voice = None  # set by CLI when whisper.cpp is configured
+        self.selfheal = None  # set by CLI when the failure monitor is enabled
         self.offset = self._load_offset()
 
     # ------------------------------------------------------------------ public
@@ -175,13 +179,14 @@ class TelegramChannel:
             return
 
         text = (message.get("text") or "").strip()
+        actor = str(user.get("id"))
         if not text.startswith("/"):
+            self._maybe_selfheal_instruction(message, text, actor)
             return
         command, _, argument = text.partition(" ")
         command = command.split("@", 1)[0].lower()
-        actor = str(user.get("id"))
         if command == "/start" or command == "/help":
-            self._reply(message, "AgentCal\n/task <文本>\n/status\n/approve <id>\n/deny <id>\n/retry <id>\n/cancel <id>\n/published <id>\n/campaign [list|show|pause|resume]\n/forms [list|show|approve|skip|submitted|suppress]")
+            self._reply(message, "AgentCal\n/task <文本>\n/status\n/approve <id>\n/deny <id>\n/retry <id>\n/cancel <id>\n/published <id>\n/campaign [list|show|pause|resume]\n/forms [list|show|approve|skip|submitted|suppress]\n/comments [list|show <task_id>]（草稿经 /approve <task_id> 批准后发送）\n/prospects [list|show <task_id>|skip <候选id>]（外部提问发现，M1 只草稿不发送）\n/heal [list|<id> <指示>]（失败自愈：查看补丁、提交/重跑或调整方向）")
         elif command == "/status":
             self._reply(message, self._status_text())
         elif command == "/task":
@@ -197,6 +202,12 @@ class TelegramChannel:
             self._reply(message, self._campaign_text(argument.strip()))
         elif command == "/forms":
             self._reply(message, self._forms_text(argument.strip(), actor))
+        elif command == "/comments":
+            self._reply(message, self._comments_text(argument.strip()))
+        elif command == "/prospects":
+            self._reply(message, self._prospects_text(argument.strip()))
+        elif command == "/heal":
+            self._reply(message, self._heal_text(argument.strip(), actor))
         elif command == "/retry":
             task_id = argument.strip()
             ok = self.fsm.retry(task_id, actor)
@@ -239,6 +250,9 @@ class TelegramChannel:
         if card == "f":
             self._on_form_callback(chat, short, action, user)
             return
+        if card == "h":
+            self._on_selfheal_callback(chat, short, action, user)
+            return
         row = self.conn.execute("SELECT task_id FROM tg_callbacks WHERE short_id=?", (short,)).fetchone()
         if row is None:
             self._send(chat.get("id"), "回调已过期")
@@ -256,6 +270,61 @@ class TelegramChannel:
             self._send(chat.get("id"), "已重排" if ok else "不可重试")
         elif action == "t":
             self._send(chat.get("id"), self._status_text())
+
+    def _on_selfheal_callback(self, chat: dict, short: str, action: str, user: dict) -> None:
+        if self.selfheal is None:
+            self._send(chat.get("id"), "失败自愈未启用")
+            return
+        row = self.conn.execute(
+            "SELECT heal_id FROM tg_selfheal_callbacks WHERE short_id=?", (short,)
+        ).fetchone()
+        if row is None:
+            self._send(chat.get("id"), "回调已过期")
+            return
+        heal_id = row["heal_id"]
+        ok = self.selfheal.decide(heal_id, action, f"tg:{user.get('id')}")
+        labels = {"a": "已提交并安排重跑", "b": "已提交 Git", "c": "请直接回复你的指示"}
+        self._send(chat.get("id"), labels.get(action, "已受理") if ok else "当前状态无法执行该操作")
+
+    def _maybe_selfheal_instruction(self, message: dict, text: str, actor: str) -> bool:
+        """A free-text reply to a pending repair card is an operator instruction."""
+        if self.selfheal is None or not text:
+            return False
+        chat = message.get("chat") or {}
+        row = self.selfheal.pending_instruction(chat.get("id"))
+        if row is None:
+            return False
+        self.selfheal.retry_with_instruction(row["id"], text[:2000], f"tg:{actor}")
+        self._reply(message, f"已收到指示，正在重新生成补丁 {row['id']}")
+        return True
+
+    def _heal_text(self, argument: str, actor: str) -> str:
+        if self.selfheal is None:
+            return "失败自愈未启用"
+        verb, _, rest = argument.partition(" ")
+        rest = rest.strip()
+        if verb in ("", "list"):
+            rows = self.selfheal.list_rows(10)
+            if not rows:
+                return "没有自愈记录"
+            return "\n".join(
+                f"- {row['id']} | {row['state']} | {row['target_agent']} | {row['error_class']}"
+                for row in rows
+            )
+        heal_id = verb
+        row = self.selfheal.row(heal_id)
+        if row is None:
+            return "没有该自愈记录"
+        if rest:
+            ok = self.selfheal.retry_with_instruction(heal_id, rest[:2000], f"tg:{actor}")
+            return "已提交指示，正在重新诊断" if ok else "当前状态无法重做"
+        return (
+            f"{row['id']} | {row['state']}\n"
+            f"agent: {row['target_agent']} | error: {row['error_class']}\n"
+            f"诊断: {str(row['diagnosis'] or '-')[:600]}\n"
+            f"失败原因: {str(row['error'] or '-')[:400]}\n"
+            f"用法：/heal {heal_id} <你的指示>"
+        )
 
     def _on_campaign_callback(self, chat: dict, short: str, action: str, user: dict) -> None:
         if self.campaign is None:
@@ -320,6 +389,89 @@ class TelegramChannel:
             self.forms.suppress(rest, "telegram")
             return "已加入抑制名单 " + rest
         return "用法：/forms [list|show <id>|approve <id>|skip <id>|submitted <id>|suppress <domain>]"
+
+    def _comments_text(self, argument: str) -> str:
+        verb, _, rest = argument.partition(" ")
+        verb, rest = verb.strip().lower(), rest.strip()
+        if verb in ("", "list"):
+            rows = self.conn.execute(
+                "SELECT id, title, state FROM tasks WHERE agent='comment-reply' "
+                "AND state NOT IN ('success','failed','canceled') ORDER BY updated_at DESC LIMIT 8"
+            ).fetchall()
+            if not rows:
+                return "没有评论回复任务"
+            return "\n".join(
+                f"- {row['id']} | {row['state']} | {str(row['title'] or '')[:60]}" for row in rows
+            )
+        if verb == "show":
+            if not rest:
+                return "用法：/comments show <task_id>"
+            name = re.sub(r"[^A-Za-z0-9_.-]", "_", rest)[:100]
+            path = (
+                Path(self.cfg.core.artifacts_dir)
+                / "comment-reply"
+                / name
+                / "drafts.json"
+            )
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return "没有草稿（可能还没到审批步骤）"
+            drafts = payload.get("drafts") or []
+            lines = [f"评论回复草稿 {rest}（{len(drafts)} 条）"]
+            for idx, item in enumerate(drafts[:8], 1):
+                lines.append(
+                    f"{idx}. [{item.get('platform') or '?'}] "
+                    f"{item.get('author') or item.get('id') or ''}\n"
+                    f"   评论：{str(item.get('text') or '')[:100]}\n"
+                    f"   回复：{str(item.get('reply') or '')[:200]}"
+                )
+            lines.append("审阅后用 /approve <task_id> 批准发送（约 90 秒内自动重跑）")
+            return "\n".join(lines)
+        return "用法：/comments [list|show <task_id>]"
+
+    def _prospects_text(self, argument: str) -> str:
+        verb, _, rest = argument.partition(" ")
+        verb, rest = verb.strip().lower(), rest.strip()
+        if verb in ("", "list"):
+            rows = self.conn.execute(
+                "SELECT id, title, state FROM tasks WHERE agent='prospect-reply' "
+                "AND state NOT IN ('success','failed','canceled') ORDER BY updated_at DESC LIMIT 8"
+            ).fetchall()
+            if not rows:
+                return "没有外部提问发现任务"
+            return "\n".join(
+                f"- {row['id']} | {row['state']} | {str(row['title'] or '')[:60]}" for row in rows
+            )
+        if verb == "show":
+            if not rest:
+                return "用法：/prospects show <task_id>"
+            name = re.sub(r"[^A-Za-z0-9_.-]", "_", rest)[:100]
+            path = (
+                Path(self.cfg.core.artifacts_dir)
+                / "prospect-reply"
+                / name
+                / "drafts.json"
+            )
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return "没有草稿（可能还没到审批步骤）"
+            drafts = payload.get("drafts") or []
+            lines = [f"外部提问回复草稿 {rest}（{len(drafts)} 条，M1 不发送）"]
+            for idx, item in enumerate(drafts[:8], 1):
+                lines.append(
+                    f"{idx}. [{item.get('domain') or '?'}] {str(item.get('title') or '')[:80]}\n"
+                    f"   {str(item.get('url') or '')[:120]}\n"
+                    f"   回复：{str(item.get('reply') or '')[:250]}"
+                )
+            lines.append("审阅后用 /approve <task_id> 批准（约 90 秒内自动重跑）")
+            return "\n".join(lines)
+        if verb == "skip":
+            if not rest or self.prospects is None:
+                return "用法：/prospects skip <候选id>"
+            return "已跳过" if self.prospects.suppress(rest) else "没有匹配候选"
+        return "用法：/prospects [list|show <task_id>|skip <候选id>]"
 
     def _on_form_callback(self, chat: dict, short: str, action: str, user: dict) -> None:
         if self.forms is None:

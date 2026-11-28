@@ -134,10 +134,69 @@ class CollectConfig:
 
 
 @dataclass(frozen=True)
+class ProspectsConfig:
+    """External question discovery: product keyword sets, bounds and disclosure.
+
+    The default is draft + human approval; there is no publish step in M1.
+    """
+
+    products: dict[str, dict] = field(default_factory=dict)
+    products_dir: str = "config/products"
+    max_per_run: int = 5
+    min_relevance: float = 0.7
+    max_age_days: int = 14
+    max_replies_per_domain_day: int = 2
+    disclosure: str = "I build {product} — happy to answer specifics."
+    reply_max_chars: int = 600
+    language: str = "en"
+    auto_approve: bool = False
+    collect: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class AuthConfig:
     client_id: str = ""
     client_secret: str = ""
     redirect_uri: str = "http://127.0.0.1:8765/callback"
+
+
+@dataclass(frozen=True)
+class CommentReplyConfig:
+    """Browser comment collection, reply drafting and the human gate.
+
+    Every platform is declarative: selectors are initial values that must be
+    calibrated against the live DOM. Nothing is posted before the gate passes.
+    """
+
+    platforms: dict[str, dict] = field(default_factory=dict)
+    max_per_platform: int = 5
+    max_replies: int = 10
+    reply_max_chars: int = 500
+    language: str = "en"
+    # The default is always draft + human approval; auto_approve is an explicit opt-in.
+    auto_approve: bool = False
+
+
+@dataclass(frozen=True)
+class SelfHealConfig:
+    """Failure monitor: LLM-proposed, test-verified fixes for failing agents.
+
+    Enabled by default but inert without an LLM router; Git commits always wait
+    for a human decision in Telegram.
+    """
+
+    enabled: bool = True
+    max_per_tick: int = 1
+    lookback_hours: int = 168
+    cooldown_hours: int = 24
+    include_blocked: bool = True
+    allowed_source_prefixes: tuple[str, ...] = ("src/agentcal/agents/",)
+    allowed_config_prefixes: tuple[str, ...] = ("config/playbooks/", "config/products/")
+    retry_delay_hours: int = 12
+    min_delay_minutes: int = 60
+    max_delay_minutes: int = 10080
+    test_timeout_s: int = 180
+    commit_prefix: str = "auto(selfheal):"
 
 
 @dataclass(frozen=True)
@@ -150,6 +209,9 @@ class AppConfig:
     campaign: CampaignConfig = field(default_factory=CampaignConfig)
     forms: FormsConfig = field(default_factory=FormsConfig)
     collect: CollectConfig = field(default_factory=CollectConfig)
+    prospects: ProspectsConfig = field(default_factory=ProspectsConfig)
+    comment_reply: CommentReplyConfig = field(default_factory=CommentReplyConfig)
+    self_heal: SelfHealConfig = field(default_factory=SelfHealConfig)
     agents: dict[str, AgentConfig] = field(default_factory=dict)
     outlets: dict[str, dict] = field(default_factory=dict)
     path: Path | None = None
@@ -211,6 +273,47 @@ def _forms(raw: dict) -> FormsConfig:
     return FormsConfig(**values)
 
 
+def _prospects(raw: dict) -> ProspectsConfig:
+    allowed = {
+        "products_dir", "max_per_run", "min_relevance", "max_age_days",
+        "max_replies_per_domain_day", "disclosure", "reply_max_chars",
+        "language", "auto_approve",
+    }
+    values = {key: value for key, value in (raw or {}).items() if key in allowed}
+    products = (raw or {}).get("products") or {}
+    values["products"] = {
+        str(name): dict(spec) for name, spec in products.items() if isinstance(spec, dict)
+    }
+    values["collect"] = dict((raw or {}).get("collect") or {})
+    return ProspectsConfig(**values)
+
+
+def _comment_reply(raw: dict) -> CommentReplyConfig:
+    allowed = {
+        "max_per_platform", "max_replies", "reply_max_chars", "language", "auto_approve",
+    }
+    values = {key: value for key, value in (raw or {}).items() if key in allowed}
+    platforms = (raw or {}).get("platforms") or {}
+    values["platforms"] = {
+        str(name): dict(spec) for name, spec in platforms.items() if isinstance(spec, dict)
+    }
+    return CommentReplyConfig(**values)
+
+
+def _self_heal(raw: dict) -> SelfHealConfig:
+    allowed = {
+        "enabled", "max_per_tick", "lookback_hours", "cooldown_hours", "include_blocked",
+        "allowed_source_prefixes", "allowed_config_prefixes", "retry_delay_hours",
+        "min_delay_minutes", "max_delay_minutes", "test_timeout_s", "commit_prefix",
+    }
+    values = {key: value for key, value in (raw or {}).items() if key in allowed}
+    for key in ("allowed_source_prefixes", "allowed_config_prefixes"):
+        if key in values:
+            item = values[key]
+            values[key] = (item,) if isinstance(item, str) else tuple(item)
+    return SelfHealConfig(**values)
+
+
 def _agents(raw: dict) -> dict[str, AgentConfig]:
     out: dict[str, AgentConfig] = {}
     for name, section in (raw or {}).items():
@@ -236,6 +339,9 @@ def load(path: str | Path) -> AppConfig:
         campaign=_campaign(raw.get("campaign", {})),
         forms=_forms(raw.get("forms", {})),
         collect=_collect((raw.get("forms") or {}).get("collect", {})),
+        prospects=_prospects(raw.get("prospects", {})),
+        comment_reply=_comment_reply(raw.get("comment-reply", {})),
+        self_heal=_self_heal(raw.get("self-heal", raw.get("self_heal", {}))),
         agents=_agents(raw.get("agents", {})),
         outlets={name: dict(section) for name, section in (raw.get("outlets") or {}).items()},
         path=p,

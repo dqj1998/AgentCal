@@ -81,6 +81,116 @@ primary_outlet = "medium"
 primary_wait_s = 600
 outlets = ["medium", "x", "bluesky", "linkedin", "telegraph", "devto", "note", "substack"]
 
+# Role agent: discover public questions, draft helpful replies, hold them for
+# human approval. M1 has no publish step; it only produces reviewable drafts.
+[agents.prospect-reply]
+domains = ["dev.to", "medium.com", "reddit.com", "news.ycombinator.com", "stackexchange.com", "stackoverflow.com", "superuser.com", "serverfault.com", "askubuntu.com", "x.com", "bsky.app", "linkedin.com", "note.com"]
+
+# Role agent: collect comments from signed-in browser tabs, draft short replies,
+# hold the batch for human approval (/approve <task_id>), then post it. It shares
+# the Chrome profile lock with marketing, so the two can never race.
+[agents.comment-reply]
+domains = ["medium.com", "blogger.com", "blogspot.com", "linkedin.com", "x.com", "bsky.app", "note.com", "dev.to", "substack.com", "hashnode.com", "hashnode.dev"]
+
+[comment-reply]
+max_per_platform = 5       # comments collected per platform (hard cap 20)
+max_replies = 10           # drafts generated per run (hard cap 20)
+reply_max_chars = 500
+language = "en"
+auto_approve = false       # keep false: replies are public side effects
+
+# Selectors are INITIAL VALUES. Verify them against the live DOM before enabling
+# a platform; zero comments found raises a human-required task instead of posting.
+[comment-reply.platforms.medium]
+ready_selector = "pre"
+wait_selector = "pre"
+extract_strategy = "medium-reply"
+reply_strategy = "medium-reply"
+input_selector = 'div[contenteditable="true"]:has-text("Replying to")'
+submit_selector = 'button[data-testid="ResponseRespondButton"]:not([disabled])'
+expand_selector = 'button[aria-label="responses"]'
+url = "https://medium.com/"
+
+[comment-reply.platforms.blogger]
+url = "https://www.blogger.com/blog/posts/1526695234663545459"
+host = "blogger.com"
+comment_selector = ".comment, .comment-body"
+author_selector = ".comment-author, a.g-profile"
+text_selector = ".comment-content, .comment-body"
+reply_selector = "a[href*='reply'], button[aria-label*='Reply']"
+input_selector = "textarea[name='comment'], div[contenteditable='true']"
+submit_selector = "input[value='Publish'], button[type='submit']"
+
+[comment-reply.platforms.linkedin]
+url = "https://www.linkedin.com/feed/"
+host = "linkedin.com"
+comment_selector = ".comments-comment-item, .feed-shared-comment"
+author_selector = ".comments-comment-item__name"
+text_selector = ".comments-comment-text__content"
+reply_selector = "button[aria-label*='Reply']"
+input_selector = "div[contenteditable='true']"
+submit_selector = "button[aria-label*='Post']"
+
+[comment-reply.platforms.x]
+url = "https://x.com/home"
+host = "x.com"
+comment_selector = "[data-testid='cellInnerDiv']"
+author_selector = "[data-testid='User-Name']"
+text_selector = "[data-testid='tweetText']"
+reply_selector = "[data-testid='reply']"
+input_selector = "div[contenteditable='true']"
+submit_selector = "[data-testid='tweetButtonInline']"
+
+[comment-reply.platforms.bluesky]
+url = "https://bsky.app/"
+host = "bsky.app"
+comment_selector = "[data-testid*='postView']"
+author_selector = "[data-testid='postAuthor']"
+text_selector = "[data-testid='postText']"
+reply_selector = "[aria-label*='Reply']"
+input_selector = "div[contenteditable='true']"
+submit_selector = "[aria-label*='Reply']:not([disabled])"
+
+[comment-reply.platforms.note]
+url = "https://note.com/"
+host = "note.com"
+comment_selector = "[data-testid='comment'], .comment"
+author_selector = ".comment__userName, a[href^='/u/']"
+text_selector = ".comment__body, .comment__text"
+reply_selector = "button[aria-label*='返信'], button[aria-label*='Reply']"
+input_selector = "textarea, div[contenteditable='true']"
+submit_selector = "button[type='submit']"
+
+[comment-reply.platforms.devto]
+url = "https://dev.to/"
+host = "dev.to"
+comment_selector = ".comment"
+author_selector = ".comment__author"
+text_selector = ".comment__body"
+reply_selector = "button[data-testid*='reply'], button[aria-label*='Reply']"
+input_selector = "textarea, div[contenteditable='true']"
+submit_selector = "button[type='submit']"
+
+[comment-reply.platforms.substack]
+url = "https://substack.com/"
+host = "substack.com"
+comment_selector = ".comment"
+author_selector = ".comment-author"
+text_selector = ".comment-body"
+reply_selector = "button[aria-label*='Reply']"
+input_selector = "textarea, div[contenteditable='true']"
+submit_selector = "button[type='submit']"
+
+[comment-reply.platforms.hashnode]
+url = "https://hashnode.com/"
+host = "hashnode.com"
+comment_selector = "[data-testid='comment'], .comment"
+author_selector = ".comment-author"
+text_selector = ".comment-body"
+reply_selector = "button[aria-label*='Reply']"
+input_selector = "textarea, div[contenteditable='true']"
+submit_selector = "button[type='submit']"
+
 [outlets.x]
 domains = ["x.com"]
 # Copy language defaults to English (note.com defaults to Japanese).
@@ -149,6 +259,45 @@ compose_url = "https://dqj11.substack.com/publish/post"
 # [outlets.hashnode]
 # publication_id = "..."             # provider requires a Pro plan since 2026-05-13
 
+# External question discovery. M1: collect + qualify + draft + human gate only;
+# nothing is posted. The disclosure template is mandatory whenever a product is
+# mentioned, and every claim must come from the product's claims.md file.
+[prospects]
+products_dir = "config/products"
+max_per_run = 5
+min_relevance = 0.7
+max_age_days = 14
+max_replies_per_domain_day = 2      # enforced when a publish step is added in M2
+reply_max_chars = 600
+language = "en"
+disclosure = "I build {product} — happy to answer specifics."
+auto_approve = false                # keep false: public replies are external side effects
+
+[prospects.collect]
+enabled = false
+sources = ["seeds", "file", "gemini"]
+# gemini_instance_id = ""            # doctor browsersConnected[].instanceId; first when empty
+gemini_ttl_days = 7
+gemini_daily_budget = 2
+gemini_timeout_s = 300
+qualify_per_run = 5                 # bounded per task, keeps the run under the lease
+
+[prospects.products.spotrecall]
+name = "SpotRecall"
+positioning = "Auto-close tabs without losing what you read; search your browsing memory locally."
+icp = "Privacy-conscious knowledge workers who keep too many tabs open."
+keywords = ["too many tabs", "find a closed tab", "offline page search", "local history search", "tab overload", "privacy browser extension"]
+seeds = []
+# file_path = "config/prospect_candidates-spotrecall.json"
+
+[prospects.products.mcporb]
+name = "MCPOrb"
+positioning = "Package documents into a single portable MCP knowledge orb that runs locally."
+icp = "Technical teams and consultants who need local, portable knowledge delivery."
+keywords = ["offline MCP server", "package docs for AI", "portable knowledge base", "local RAG documents", "air-gapped AI knowledge"]
+seeds = []
+# file_path = "config/prospect_candidates-mcporb.json"
+
 # Contact-form discovery bounds. Submission is always manual, by design.
 [forms]
 max_items_per_run = 5       # proposals per run (hard cap 20)
@@ -193,3 +342,21 @@ outlet_cooldown_h = 12
 # planner_timeout_s = 120.0
 # planner_price_in_per_1k = 0.0
 # planner_price_out_per_1k = 0.0
+
+# Failure monitor: diagnose failed/blocked tasks with the LLM router, propose a
+# minimal patch plus regression tests, verify locally, then ask in Telegram.
+# Inert unless an LLM router is configured (`--llm` or AGENTCAL_LLM_BASE).
+# No Git commit or task reschedule happens without your A/B choice in Telegram.
+[self-heal]
+enabled = true
+max_per_tick = 1
+lookback_hours = 168
+cooldown_hours = 24
+include_blocked = true
+allowed_source_prefixes = ["src/agentcal/agents/"]
+allowed_config_prefixes = ["config/playbooks/", "config/products/"]
+retry_delay_hours = 12
+min_delay_minutes = 60
+max_delay_minutes = 10080
+test_timeout_s = 180
+commit_prefix = "auto(selfheal):"
