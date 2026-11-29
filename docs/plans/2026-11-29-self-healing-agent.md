@@ -55,6 +55,24 @@ self_heal_runs（新表，去重/冷却/决策状态）
 4. Git 只 `add` 明确列出的文件，不 `push`，不提交密钥文件。
 5. 所有依赖（LLM / 测试执行 / Git）都可注入 fake，测试完全离线。
 
+## 2026-11-29 追加：OpenRouter 后端
+
+- 用户确认：自愈 LLM 走 OpenRouter；缺省用 DeepSeek 最新模型；尽量自动选“用户最多”的模型。
+- 外部事实来源：
+  - Gemini（Chrome 已登录会话）给出 OpenRouter 静态 API 规范：
+    `/api/v1/chat/completions`、`Bearer` 认证、推荐 `HTTP-Referer`/`X-Title`、
+    `response_format.json_schema` 结构、`/api/v1/models` 字段；其回答在动态信息处被截断，
+    且明确说明无法实时联网。
+  - 本机直连 `https://openrouter.ai/rankings.md`（实测）给出按周 token 排名，第一名
+    `deepseek/deepseek-v4.1-flash-1017`（83.1T tokens/week）。
+  - 本机直连 `/api/v1/models`（用现有 key，不打印）确认该模型存在、`created=1792225624`、
+    上下文 1,048,576、支持 `response_format`/`structured_outputs`；该接口不含使用量字段。
+- 实现：`llm/openrouter.py` 提供与 `LlmRouter.generate()` 同签名的后端；严格 schema 转换
+  （全部属性 required + `additionalProperties:false`）、一次修复重试、`llm_calls` 记账；
+  排名解析 + 支持参数过滤 + 24h 缓存；失败回落到配置的 DeepSeek 默认模型。
+- 实测：真实 key 的一次最小调用返回 `{"answer":"OK"}`，选中模型即
+  `deepseek/deepseek-v4.1-flash-1017`。
+
 ## 改动清单
 
 | 文件 | 作用 |
@@ -68,4 +86,6 @@ self_heal_runs（新表，去重/冷却/决策状态）
 | `telegram.py` | `h` 卡片回调、`/heal`、自由文本指示入口 |
 | `supervisor.py` / `cli.py` | 接入与命令 |
 | `config/agentcal.example.toml` / `README.md` | 文档 |
+| `llm/openrouter.py` | OpenRouter 后端：严格 schema、排名自动选模、成本记账 |
 | `tests/test_selfheal.py` | 覆盖上述不变量与 A/B/C/失败分支 |
+| `tests/test_openrouter.py` | 覆盖 payload、headers、修复重试、选模、缓存与成本 |
