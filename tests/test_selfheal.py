@@ -45,8 +45,9 @@ class NoSourceTextRegression(unittest.TestCase):
 
 
 class FakeProvider:
-    def __init__(self, proposal=None, error=None):
+    def __init__(self, proposal=None, error=None, proposals=None):
         self.proposal = proposal
+        self.proposals = list(proposals or [])
         self.error = error
         self.contexts: list[dict] = []
 
@@ -54,7 +55,7 @@ class FakeProvider:
         self.contexts.append(context)
         if self.error is not None:
             raise self.error
-        return self.proposal
+        return self.proposals.pop(0) if self.proposals else self.proposal
 
 
 class FakeRunner:
@@ -229,6 +230,16 @@ class SelfHealTest(unittest.TestCase):
             with self.assertRaises(HealError):
                 self.agent._validate(proposal)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM self_heal_runs").fetchone()[0], 0)
+
+    def test_semantic_rejection_gets_one_retry_with_feedback(self):
+        bad = self._proposal()
+        bad["target_file"] = "config/playbooks/missing.toml"
+        self.provider.proposals = [bad, self._proposal()]
+        self._failed("tsk_fail")
+        row = self.agent.propose(self.agent.detect_failures()[0])
+        self.assertEqual(row["state"], "ready")
+        self.assertEqual(len(self.provider.contexts), 2)
+        self.assertIn("上次补丁被拒绝", self.provider.contexts[-1]["operator_instruction"])
 
     def test_unsafe_test_content_is_rejected(self):
         proposal = self._proposal(test_source=TEST_SOURCE + "\nimport subprocess\n")

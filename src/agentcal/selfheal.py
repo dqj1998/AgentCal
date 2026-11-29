@@ -444,6 +444,10 @@ class SelfHealAgent:
         target = _safe_relative(str(proposal.get("target_file", "")))
         if target is None or not self._allowed(target):
             raise HealError(f"target_not_allowed:{proposal.get('target_file')!r}")
+        if _context is not None:
+            candidates = set((_context.get("candidate_sources") or {}).keys())
+            if candidates and target not in candidates:
+                raise HealError(f"target_not_in_context:{target}")
         find = str(proposal.get("find") or "")
         replace = str(proposal.get("replace") or "")
         if not (16 <= len(find) <= 20000):
@@ -714,7 +718,20 @@ class SelfHealAgent:
         validated: ValidatedProposal | None = None
         try:
             context = self._context(group, instruction)
-            validated = self._validate(self.provider.propose(context), context, heal_id)
+            try:
+                validated = self._validate(self.provider.propose(context), context, heal_id)
+            except HealError as exc:
+                # Semantic rejections (bad target, non-unique find) get one
+                # repair round with the exact reason fed back to the LLM.
+                retry_context = dict(context)
+                retry_context["operator_instruction"] = (
+                    str(instruction or "")
+                    + "\n上次补丁被拒绝：" + str(exc)
+                    + "。请重新生成：target_file 必须来自 candidate_sources，find 必须唯一命中。"
+                ).strip()
+                validated = self._validate(
+                    self.provider.propose(retry_context), retry_context, heal_id
+                )
             patch = self._apply(validated, heal_id)
             runner = self.tests or SubprocessTestRunner(self.repo_root, self.cfg)
             result = runner.run(list(patch.changed), list(patch.created))
