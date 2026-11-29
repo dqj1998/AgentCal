@@ -5,7 +5,7 @@ A local-first, privacy-focused AI Agent platform driven purely by Google Calenda
 ## Status: MVP (M0-M3) implemented
 
 Design baseline: `AgentCal 平台架构设计方案 v4.0.md` in the project root (one level up, next to the v3.0 PDF).
-511 tests, stdlib `unittest`, no network required for the suite.
+512 tests, stdlib `unittest`, no network required for the suite.
 
 Calendar items carry an `ac` marker. Intake accepts `[ac]`, `(ac)`, `ac:`, `ac)`, `【ac】` and similar
 forms, strips it from the task title, and projection rewrites the summary to the canonical `ac: <title>`.
@@ -47,9 +47,10 @@ next run without restarting the supervisor.
 
 The repair LLM uses OpenRouter by default (`[self-heal]` in `config/agentcal.example.toml`):
 `model = "deepseek/deepseek-v4.1-flash-1017"` is the default and the fallback, while
-`auto_select_top = true` picks the most-used model from
-`https://openrouter.ai/rankings.md` (filtered to models supporting structured outputs,
-cached 24h under `artifacts/selfheal/top_model.json`). Calls use OpenRouter's
+`auto_select_top = true` picks the cheapest model among the 3 most-used from
+`https://openrouter.ai/rankings.md` (filtered to models supporting structured outputs;
+re-checked every `model_refresh_hours = 48`, cached under `artifacts/selfheal/top_model.json`).
+Calls use OpenRouter's
 `/api/v1/chat/completions` with strict `response_format.json_schema` and are recorded in
 `llm_calls`. Set `use_openrouter = false` to fall back to the local `LlmRouter`.
 Only `src/agentcal/agents/**.py`, `config/playbooks/**`, `config/products/**` and
@@ -257,7 +258,7 @@ src/agentcal/
   browser/    profile.py humanizer.py grounding.py vision.py
   selfheal.py                                  # failure monitor -> LLM patch -> tests -> A/B/C
   voice.py cli.py
-tests/                                          # 511 tests
+tests/                                          # 512 tests
 docs/adr/                                       # 0001 truth source, 0002 envelope, 0003 CDP
 ```
 

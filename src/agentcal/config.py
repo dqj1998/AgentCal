@@ -205,7 +205,7 @@ class SelfHealConfig:
     model: str = "deepseek/deepseek-v4.1-flash-1017"
     auto_select_top: bool = True
     top_model_url: str = "https://openrouter.ai/rankings.md"
-    top_model_cache_hours: int = 24
+    model_refresh_hours: int = 48
     openrouter_timeout_s: float = 120.0
 
 
@@ -316,7 +316,7 @@ def _self_heal(raw: dict) -> SelfHealConfig:
         "allowed_source_prefixes", "allowed_config_prefixes", "retry_delay_hours",
         "min_delay_minutes", "max_delay_minutes", "test_timeout_s", "commit_prefix",
         "use_openrouter", "openrouter_base_url", "openrouter_key_name", "model",
-        "auto_select_top", "top_model_url", "top_model_cache_hours", "openrouter_timeout_s",
+        "auto_select_top", "top_model_url", "model_refresh_hours", "openrouter_timeout_s",
     }
     values = {key: value for key, value in (raw or {}).items() if key in allowed}
     for key in ("allowed_source_prefixes", "allowed_config_prefixes"):

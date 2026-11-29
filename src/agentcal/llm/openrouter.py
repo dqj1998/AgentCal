@@ -57,7 +57,8 @@ class OpenRouterRouter:
         model: str = "deepseek/deepseek-v4.1-flash-1017",
         auto_select_top: bool = True,
         top_model_url: str = "https://openrouter.ai/rankings.md",
-        cache_hours: int = 24,
+        cache_hours: int = 48,
+        top_n: int = 3,
         timeout_s: float = 120.0,
         app_title: str = "AgentCal-SelfHeal",
     ):
@@ -71,9 +72,11 @@ class OpenRouterRouter:
         self.auto_select_top = auto_select_top
         self.top_model_url = top_model_url
         self.cache_hours = cache_hours
+        self.top_n = max(top_n, 1)
         self.timeout_s = timeout_s
         self.app_title = app_title
         self._model: str | None = None
+        self._selected_at: str | None = None
         self._pricing: dict[str, dict] = {}
 
     # ------------------------------------------------------------------ model
@@ -84,44 +87,75 @@ class OpenRouterRouter:
             root = Path.cwd() / root
         return root / "selfheal" / "top_model.json"
 
+    def _fresh(self, saved_at: str | None) -> bool:
+        if not saved_at:
+            return False
+        try:
+            return parse_iso(saved_at) >= self.clock() - timedelta(hours=self.cache_hours)
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _price_score(model_id: str, pricing: dict[str, dict]) -> float:
+        """Per-token prompt + completion price; unknown pricing sorts last."""
+        prices = pricing.get(model_id) or {}
+        try:
+            return float(prices.get("prompt") or 0) + float(prices.get("completion") or 0)
+        except (TypeError, ValueError):
+            return float("inf")
+
     def selected_model(self) -> str:
-        if self._model is not None:
+        if self._model is not None and self._fresh(self._selected_at):
             return self._model
         if self.auto_select_top:
-            cached = self._cached_model()
-            if cached:
-                self._model = cached
+            cached, cached_at = self._cached_model()
+            if cached and self._fresh(cached_at):
+                self._set_model(cached, cached_at)
                 return cached
             try:
-                ranked = self._ranked_models()
-                supported = self._supported_models()
-                for model_id in ranked:
-                    params = set(supported.get(model_id) or ())
-                    if "response_format" in params or "structured_outputs" in params:
-                        self._model = model_id
-                        self._write_cache(model_id)
-                        return model_id
+                # Cheapest model among the top N most-used; ties keep the more
+                # popular one, since the ranking is already in usage order.
+                ranked = self._ranked_models()[: self.top_n]
+                supported, pricing = self._model_catalog()
+                self._pricing = pricing
+                candidates = [
+                    (rank, model_id)
+                    for rank, model_id in enumerate(ranked)
+                    if "response_format" in set(supported.get(model_id) or ())
+                    or "structured_outputs" in set(supported.get(model_id) or ())
+                ]
+                if candidates:
+                    chosen = min(candidates, key=lambda pair: (self._price_score(pair[1], pricing), pair[0]))[1]
+                    self._set_model(chosen, iso(self.clock()))
+                    self._write_cache(chosen)
+                    return chosen
             except Exception:  # noqa: BLE001 - ranking is optional, default wins
                 log.warning("OpenRouter top-model discovery failed", exc_info=True)
-        self._model = self.default_model
-        return self._model
+        self._set_model(self.default_model, iso(self.clock()))
+        return self.default_model
 
-    def _cached_model(self) -> str | None:
+    def _set_model(self, model: str, saved_at: str) -> None:
+        self._model = model
+        self._selected_at = saved_at
+        self._pricing = self._pricing or {}
+
+    def _cached_model(self) -> tuple[str | None, str | None]:
         try:
             payload = json.loads(self._cache_path.read_text(encoding="utf-8"))
-            saved_at = parse_iso(payload["at"])
+            saved_at = str(payload.get("at") or "")
+            parse_iso(saved_at)
         except (OSError, ValueError, KeyError, TypeError):
-            return None
-        if saved_at < self.clock() - timedelta(hours=self.cache_hours):
-            return None
-        model = str(payload.get("model") or "")
-        return model or None
+            return None, None
+        return str(payload.get("model") or "") or None, saved_at
 
     def _write_cache(self, model: str) -> None:
         path = self._cache_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            json.dumps({"model": model, "at": iso(self.clock())}, ensure_ascii=False),
+            json.dumps(
+                {"model": model, "at": iso(self.clock()), "criteria": "cheapest_of_top_3"},
+                ensure_ascii=False,
+            ),
             encoding="utf-8",
         )
 
@@ -130,20 +164,21 @@ class OpenRouterRouter:
         response.raise_for_status()
         return _TOP_MODEL.findall(response.text)
 
-    def _supported_models(self) -> dict[str, list[str]]:
+    def _model_catalog(self) -> tuple[dict[str, list[str]], dict[str, dict]]:
         response = self.client.get(
             f"{self.base_url}/models", headers=self._headers(), timeout=self.timeout_s
         )
         response.raise_for_status()
         data = response.json().get("data") or []
-        out: dict[str, list[str]] = {}
+        supported: dict[str, list[str]] = {}
+        pricing: dict[str, dict] = {}
         for item in data:
             model_id = item.get("id")
             if not model_id:
                 continue
-            out[model_id] = list(item.get("supported_parameters") or [])
-            self._pricing[model_id] = dict(item.get("pricing") or {})
-        return out
+            supported[model_id] = list(item.get("supported_parameters") or [])
+            pricing[model_id] = dict(item.get("pricing") or {})
+        return supported, pricing
 
     # ------------------------------------------------------------------- call
     def _headers(self) -> dict[str, str]:

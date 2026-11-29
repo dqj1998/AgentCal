@@ -126,22 +126,52 @@ class OpenRouterTest(unittest.TestCase):
             router.generate([{"role": "user", "content": "x"}], SCHEMA)
 
     # ---------------------------------------------------------- model choice
-    def test_auto_selects_top_ranked_supported_model(self):
+    def test_auto_selects_cheapest_of_top_three(self):
         rankings = (
             "## Top models\n\n"
-            "1. [Model A](https://openrouter.ai/tencent/hy4-flash) — 1T\n"
-            "2. [DeepSeek](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017) — 2T\n"
+            "1. [A](https://openrouter.ai/provider/a) — 1T\n"
+            "2. [B](https://openrouter.ai/provider/b) — 2T\n"
+            "3. [C](https://openrouter.ai/provider/c) — 3T\n"
+            "4. [D](https://openrouter.ai/provider/d) — 4T\n"
         )
         models = [
-            {"id": "tencent/hy4-flash", "supported_parameters": ["response_format"], "pricing": {}},
-            {"id": "deepseek/deepseek-v4.1-flash-1017", "supported_parameters": [], "pricing": {}},
+            {"id": "provider/a", "supported_parameters": ["response_format"],
+             "pricing": {"prompt": "0.002", "completion": "0.002"}},
+            {"id": "provider/b", "supported_parameters": ["structured_outputs"],
+             "pricing": {"prompt": "0.0001", "completion": "0.0002"}},
+            {"id": "provider/c", "supported_parameters": ["response_format"],
+             "pricing": {"prompt": "0.001", "completion": "0.001"}},
+            # Cheaper but outside the top 3: must never be chosen.
+            {"id": "provider/d", "supported_parameters": ["response_format"],
+             "pricing": {"prompt": "0", "completion": "0"}},
         ]
         api = FakeOpenRouter(rankings=rankings, models=models)
         router = self._router(api, auto_select_top=True)
         router.generate([{"role": "user", "content": "x"}], SCHEMA)
         post = [call for call in api.calls if call[1].endswith("chat/completions")][-1]
-        self.assertEqual(post[2]["model"], "tencent/hy4-flash")
-        self.assertEqual((self.dir / "artifacts/selfheal/top_model.json").is_file(), True)
+        self.assertEqual(post[2]["model"], "provider/b")
+        cache = json.loads((self.dir / "artifacts/selfheal/top_model.json").read_text())
+        self.assertEqual(cache["criteria"], "cheapest_of_top_3")
+
+    def test_refreshes_selection_after_48_hours(self):
+        def model(model_id, price):
+            return {"id": model_id, "supported_parameters": ["response_format"],
+                    "pricing": {"prompt": price, "completion": price}}
+
+        api = FakeOpenRouter(
+            rankings="1. [Old](https://openrouter.ai/provider/old) — 1T\n",
+            models=[model("provider/old", "0.0001"), model("provider/new", "0.0002")],
+        )
+        router = self._router(api, auto_select_top=True)
+        self.assertEqual(router.selected_model(), "provider/old")
+        self.clock.advance(47 * 3600)
+        self.assertEqual(router.selected_model(), "provider/old")
+        self.assertFalse(any("rankings" in call[1] for call in api.calls[1:]))
+
+        api.rankings = "1. [New](https://openrouter.ai/provider/new) — 1T\n"
+        self.clock.advance(2 * 3600)
+        self.assertEqual(router.selected_model(), "provider/new")
+        self.assertTrue(any("rankings" in call[1] for call in api.calls[1:]))
 
     def test_default_model_when_ranking_unavailable(self):
         api = FakeOpenRouter(fail_rankings=True, models=[])
@@ -197,14 +227,14 @@ class OpenRouterTest(unittest.TestCase):
             'model = "deepseek/deepseek-v4.1-flash-1017"\n'
             "auto_select_top = false\n"
             'top_model_url = "https://openrouter.ai/rankings.md"\n'
-            "top_model_cache_hours = 12\n"
+            "model_refresh_hours = 12\n"
             "openrouter_timeout_s = 90.0\n",
             encoding="utf-8",
         )
         cfg = load(path)
         self.assertEqual(cfg.self_heal.model, "deepseek/deepseek-v4.1-flash-1017")
         self.assertFalse(cfg.self_heal.auto_select_top)
-        self.assertEqual(cfg.self_heal.top_model_cache_hours, 12)
+        self.assertEqual(cfg.self_heal.model_refresh_hours, 12)
         self.assertEqual(cfg.self_heal.openrouter_timeout_s, 90.0)
 
 
