@@ -462,6 +462,15 @@ class SelfHealAgent:
             if not isinstance(item, dict):
                 raise HealError("test_not_object")
             rel = _safe_relative(str(item.get("path") or ""))
+            # Models sometimes place the regression test beside the source.
+            # Relocate any test_*.py into tests/ instead of rejecting it.
+            if (
+                rel is not None
+                and not rel.startswith("tests/")
+                and rel.endswith(".py")
+                and PurePosixPath(rel).name.startswith("test_")
+            ):
+                rel = f"tests/{PurePosixPath(rel).name}"
             if (
                 rel is None
                 or not rel.startswith("tests/")
