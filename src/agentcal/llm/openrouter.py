@@ -59,7 +59,8 @@ class OpenRouterRouter:
         top_model_url: str = "https://openrouter.ai/rankings.md",
         cache_hours: int = 48,
         top_n: int = 3,
-        timeout_s: float = 120.0,
+        timeout_s: float = 90.0,
+        max_tokens: int = 3000,
         app_title: str = "AgentCal-SelfHeal",
     ):
         self.client = client
@@ -74,6 +75,7 @@ class OpenRouterRouter:
         self.cache_hours = cache_hours
         self.top_n = max(top_n, 1)
         self.timeout_s = timeout_s
+        self.max_tokens = max_tokens
         self.app_title = app_title
         self._model: str | None = None
         self._selected_at: str | None = None
@@ -214,6 +216,7 @@ class OpenRouterRouter:
                 "messages": current,
                 "stream": False,
                 "temperature": 0,
+                "max_tokens": self.max_tokens,
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {

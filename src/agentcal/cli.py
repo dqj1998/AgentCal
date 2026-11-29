@@ -74,6 +74,7 @@ def _selfheal_provider(cfg, conn, clock, router):
                 top_model_url=spec.top_model_url,
                 cache_hours=spec.model_refresh_hours,
                 timeout_s=spec.openrouter_timeout_s,
+                max_tokens=spec.openrouter_max_tokens,
             )
             return LlmProposalProvider(remote)
         except secrets.SecretMissing:
