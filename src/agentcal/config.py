@@ -197,6 +197,16 @@ class SelfHealConfig:
     max_delay_minutes: int = 10080
     test_timeout_s: int = 180
     commit_prefix: str = "auto(selfheal):"
+    # OpenRouter is the default repair backend; fall back to LlmRouter when no
+    # OpenRouter key is available or use_openrouter is false.
+    use_openrouter: bool = True
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_key_name: str = "copywrite_key"
+    model: str = "deepseek/deepseek-v4.1-flash-1017"
+    auto_select_top: bool = True
+    top_model_url: str = "https://openrouter.ai/rankings.md"
+    top_model_cache_hours: int = 24
+    openrouter_timeout_s: float = 120.0
 
 
 @dataclass(frozen=True)
@@ -305,6 +315,8 @@ def _self_heal(raw: dict) -> SelfHealConfig:
         "enabled", "max_per_tick", "lookback_hours", "cooldown_hours", "include_blocked",
         "allowed_source_prefixes", "allowed_config_prefixes", "retry_delay_hours",
         "min_delay_minutes", "max_delay_minutes", "test_timeout_s", "commit_prefix",
+        "use_openrouter", "openrouter_base_url", "openrouter_key_name", "model",
+        "auto_select_top", "top_model_url", "top_model_cache_hours", "openrouter_timeout_s",
     }
     values = {key: value for key, value in (raw or {}).items() if key in allowed}
     for key in ("allowed_source_prefixes", "allowed_config_prefixes"):

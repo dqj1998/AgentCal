@@ -26,6 +26,7 @@ from .forms import FormStore
 from .fsm import Fsm, new_id
 from .http import make_client
 from .llm.calibrate import calibrate
+from .llm.openrouter import OpenRouterRouter
 from .llm.router import LlmRouter
 from .notifier import TelegramNotifier
 from .poller import CalendarPoller
@@ -44,6 +45,32 @@ def _build_router(args, cfg, conn, clock):
     if not base:
         return None
     return LlmRouter(make_client(), cfg, conn, clock, base_url=base, agents=sorted(REGISTRY))
+
+
+def _selfheal_provider(cfg, conn, clock, router):
+    """Prefer OpenRouter (top-ranked model, DeepSeek default); fall back to local LLM."""
+    spec = cfg.self_heal
+    if spec.use_openrouter:
+        try:
+            if not secrets.get_text(spec.openrouter_key_name):
+                raise secrets.SecretMissing(spec.openrouter_key_name)
+            remote = OpenRouterRouter(
+                make_client(),
+                cfg,
+                conn,
+                clock,
+                base_url=spec.openrouter_base_url,
+                key_name=spec.openrouter_key_name,
+                model=spec.model,
+                auto_select_top=spec.auto_select_top,
+                top_model_url=spec.top_model_url,
+                cache_hours=spec.top_model_cache_hours,
+                timeout_s=spec.openrouter_timeout_s,
+            )
+            return LlmProposalProvider(remote)
+        except secrets.SecretMissing:
+            logging.warning("OpenRouter key unavailable; using local LLM router for self-heal")
+    return LlmProposalProvider(router) if router is not None else None
 
 
 def _runtime(args, *, offline: bool = False, local: bool = False):
@@ -104,7 +131,7 @@ def _runtime(args, *, offline: bool = False, local: bool = False):
             cfg,
             fsm,
             clock,
-            provider=LlmProposalProvider(router),
+            provider=_selfheal_provider(cfg, conn, clock, router),
             notifier=notifier,
             repo_root=(cfg.path.parent if cfg.path else None),
         )
@@ -574,7 +601,7 @@ def _selfheal_runtime(args):
         cfg,
         fsm,
         clock,
-        provider=(LlmProposalProvider(router) if router is not None else None),
+        provider=_selfheal_provider(cfg, conn, clock, router),
         notifier=notifier,
         repo_root=(cfg.path.parent if cfg.path else None),
     )

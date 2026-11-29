@@ -5,7 +5,7 @@ A local-first, privacy-focused AI Agent platform driven purely by Google Calenda
 ## Status: MVP (M0-M3) implemented
 
 Design baseline: `AgentCal 平台架构设计方案 v4.0.md` in the project root (one level up, next to the v3.0 PDF).
-498 tests, stdlib `unittest`, no network required for the suite.
+508 tests, stdlib `unittest`, no network required for the suite.
 
 Calendar items carry an `ac` marker. Intake accepts `[ac]`, `(ac)`, `ac:`, `ac)`, `【ac】` and similar
 forms, strips it from the task title, and projection rewrites the summary to the canonical `ac: <title>`.
@@ -44,6 +44,14 @@ If no safe patch can be produced, Telegram receives a detailed failure report an
 A passing patch stays on disk **uncommitted** until you press A or B; C reverts it first.
 Workers are separate short-lived processes, so a committed patch is picked up by the
 next run without restarting the supervisor.
+
+The repair LLM uses OpenRouter by default (`[self-heal]` in `config/agentcal.example.toml`):
+`model = "deepseek/deepseek-v4.1-flash-1017"` is the default and the fallback, while
+`auto_select_top = true` picks the most-used model from
+`https://openrouter.ai/rankings.md` (filtered to models supporting structured outputs,
+cached 24h under `artifacts/selfheal/top_model.json`). Calls use OpenRouter's
+`/api/v1/chat/completions` with strict `response_format.json_schema` and are recorded in
+`llm_calls`. Set `use_openrouter = false` to fall back to the local `LlmRouter`.
 Only `src/agentcal/agents/**.py`, `config/playbooks/**`, `config/products/**` and
 `tests/test_selfheal_*.py` are writable. `config/agentcal.toml`, credentials and
 migrations are never eligible. No `git push` is performed. See
@@ -249,7 +257,7 @@ src/agentcal/
   browser/    profile.py humanizer.py grounding.py vision.py
   selfheal.py                                  # failure monitor -> LLM patch -> tests -> A/B/C
   voice.py cli.py
-tests/                                          # 498 tests
+tests/                                          # 508 tests
 docs/adr/                                       # 0001 truth source, 0002 envelope, 0003 CDP
 ```
 

@@ -360,3 +360,14 @@ min_delay_minutes = 60
 max_delay_minutes = 10080
 test_timeout_s = 180
 commit_prefix = "auto(selfheal):"
+# Repair backend: OpenRouter by default. `model` is both the fallback and the
+# default latest DeepSeek model; when auto_select_top is true the most-used
+# model from https://openrouter.ai/rankings.md is picked (cached 24h) instead.
+use_openrouter = true
+openrouter_base_url = "https://openrouter.ai/api/v1"
+openrouter_key_name = "copywrite_key"   # env AGENTCAL_COPYWRITE_KEY / Keychain
+model = "deepseek/deepseek-v4.1-flash-1017"
+auto_select_top = true
+top_model_url = "https://openrouter.ai/rankings.md"
+top_model_cache_hours = 24
+openrouter_timeout_s = 120.0
