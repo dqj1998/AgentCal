@@ -60,7 +60,7 @@ class OpenRouterRouter:
         cache_hours: int = 48,
         top_n: int = 3,
         timeout_s: float = 90.0,
-        max_tokens: int = 3000,
+        max_tokens: int = 8000,
         app_title: str = "AgentCal-SelfHeal",
     ):
         self.client = client
@@ -239,7 +239,12 @@ class OpenRouterRouter:
             if response.status_code >= 400:
                 raise LlmUnavailable(f"http_{response.status_code}:{response.text[:200]}")
             data = response.json()
-            content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            choice = (data.get("choices") or [{}])[0]
+            if choice.get("finish_reason") == "length":
+                raise LlmUnavailable(
+                    f"max_tokens_exceeded:{self.max_tokens}: raise [self-heal] openrouter_max_tokens"
+                )
+            content = (choice.get("message") or {}).get("content") or ""
             try:
                 obj = json.loads(content)
             except (TypeError, json.JSONDecodeError):

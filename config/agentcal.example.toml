@@ -374,4 +374,4 @@ top_model_url = "https://openrouter.ai/rankings.md"
 model_refresh_hours = 48
 openrouter_timeout_s = 90.0
 # Bound generation time: an unbounded patch+test reply can hang the loop for minutes.
-openrouter_max_tokens = 3000
+openrouter_max_tokens = 8000
