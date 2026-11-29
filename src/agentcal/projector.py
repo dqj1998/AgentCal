@@ -38,9 +38,9 @@ NOTICE_MINUTES = 15
 _AGENT_LABEL = re.compile(r"^\[Agent[^\]]*\]\s*")
 
 
-def _notice_id(task_id: str, until: str) -> str:
-    """Deterministic Calendar id (base32hex-safe) so a repeat insert is a 409, not a copy."""
-    return "agentcal" + hashlib.sha256(f"{task_id}:{until}".encode()).hexdigest()[:40]
+def _notice_id(task_id: str) -> str:
+    """One stable notice per task: repeated defers update it instead of adding events."""
+    return "agentcal" + hashlib.sha256(task_id.encode()).hexdigest()[:40]
 
 
 class CalendarProjector:
@@ -82,21 +82,36 @@ class CalendarProjector:
         if task is None or task["state"] != "pending" or not task["not_before"]:
             return True
         until = task["not_before"]
+        event_id = _notice_id(task_id)
         body = {
-            "id": _notice_id(task_id, until),
             "summary": f"{NOTICE_SUMMARY}：{_AGENT_LABEL.sub('', task['title'] or '')[:120]}",
             "description": self._notice_text(task, until),
             "start": {"dateTime": until},
             "end": {"dateTime": iso(parse_iso(until) + timedelta(minutes=NOTICE_MINUTES))},
-            "transparency": "transparent",
         }
         # Notices belong on the AgentCal calendar unless a separate one is configured.
         calendar = self.cfg.core.notice_calendar_id or self.cfg.core.calendar_id
         try:
-            self.transport.insert_event(calendar, body)
+            existing = self.transport.get_event(calendar, event_id)
         except CalendarError as exc:
-            if getattr(exc, "status", None) == 409:  # the deterministic id already exists
-                return True
+            if getattr(exc, "status", None) != 404:
+                self._remember_error(task_id, str(exc))
+                return False
+            try:
+                self.transport.insert_event(calendar, dict(body, id=event_id, transparency="transparent"))
+            except CalendarError as insert_exc:
+                if getattr(insert_exc, "status", None) == 409:
+                    return True
+                self._remember_error(task_id, str(insert_exc))
+                return False
+            return True
+        try:
+            self.transport.patch_event(
+                calendar, event_id, body, etag=existing.get("etag") or ""
+            )
+        except PreconditionFailed:
+            return False
+        except CalendarError as exc:
             self._remember_error(task_id, str(exc))
             return False
         return True

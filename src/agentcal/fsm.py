@@ -17,6 +17,9 @@ log = logging.getLogger(__name__)
 TERMINAL_TASK_STATES = frozenset({"success", "failed", "canceled"})
 BACKOFF_S = (30, 120, 480)
 APPROVAL_TTL_S = 86400
+# A short defer (e.g. waiting 30s for a primary outlet) must not create a
+# calendar notice: 8 outlets × 5 defers produced 35 notice events in one run.
+NOTICE_MIN_WAIT_S = 300
 
 
 @dataclass
@@ -386,12 +389,17 @@ class Fsm:
                 "UPDATE tasks SET state='pending', not_before=?, due_at=?, updated_at=? WHERE id=?",
                 (until_s, until_s, now_s, task_id),
             )
-            self.conn.execute(
-                """INSERT INTO projection_outbox(task_id, kind, attempts, next_attempt_at, last_error)
-                   VALUES(?, 'retry_notice', 0, ?, NULL)
-                   ON CONFLICT(task_id, kind) DO UPDATE SET next_attempt_at=excluded.next_attempt_at""",
-                (task_id, now_s),
-            )
+            try:
+                wait_s = (parse_iso(until_s) - self._now()).total_seconds()
+            except (TypeError, ValueError):
+                wait_s = 0.0
+            if wait_s >= NOTICE_MIN_WAIT_S:
+                self.conn.execute(
+                    """INSERT INTO projection_outbox(task_id, kind, attempts, next_attempt_at, last_error)
+                       VALUES(?, 'retry_notice', 0, ?, NULL)
+                       ON CONFLICT(task_id, kind) DO UPDATE SET next_attempt_at=excluded.next_attempt_at""",
+                    (task_id, now_s),
+                )
             self._enqueue_projection(task_id, now_s)
             self._enqueue_notification(task_id, "scheduled", now_s)
         return True

@@ -57,6 +57,19 @@ class FsmTest(unittest.TestCase):
             self.clock.advance(600)
         self.assertEqual(self.fsm.task(task_id)["state"], "failed")
 
+    def test_short_defer_does_not_create_a_calendar_notice(self):
+        task_id = insert_task(self.conn, self.cfg)
+        run = self.fsm.claim(task_id)
+        self.fsm.start(run["id"])
+        until = "2026-01-01T09:00:30Z"  # 30s wait for a primary outlet
+        self.assertTrue(self.fsm.defer(run["id"], until, "defer:retry_after_s=30:waiting_for_medium"))
+        self.assertEqual(
+            count(self.conn, "SELECT COUNT(*) FROM projection_outbox WHERE kind='retry_notice'"), 0
+        )
+        self.assertEqual(
+            count(self.conn, "SELECT COUNT(*) FROM notifications WHERE kind='scheduled'"), 1
+        )
+
     def test_publish_quota_defers_without_a_human_and_keeps_the_attempt(self):
         task_id = insert_task(self.conn, self.cfg)
         run = self.fsm.claim(task_id)
