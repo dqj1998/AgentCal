@@ -47,6 +47,14 @@ def _build_router(args, cfg, conn, clock):
     return LlmRouter(make_client(), cfg, conn, clock, base_url=base, agents=sorted(REGISTRY))
 
 
+def _repo_root(cfg) -> Path:
+    """Config lives in <repo>/config/, so the code/test tree is one level up."""
+    if not cfg.path:
+        return Path.cwd()
+    directory = cfg.path.resolve().parent
+    return directory.parent if directory.name == "config" else directory
+
+
 def _selfheal_provider(cfg, conn, clock, router):
     """Prefer OpenRouter (top-ranked model, DeepSeek default); fall back to local LLM."""
     spec = cfg.self_heal
@@ -133,7 +141,7 @@ def _runtime(args, *, offline: bool = False, local: bool = False):
             clock,
             provider=_selfheal_provider(cfg, conn, clock, router),
             notifier=notifier,
-            repo_root=(cfg.path.parent if cfg.path else None),
+            repo_root=_repo_root(cfg),
         )
         if channel is not None:
             channel.selfheal = selfheal
@@ -603,7 +611,7 @@ def _selfheal_runtime(args):
         clock,
         provider=_selfheal_provider(cfg, conn, clock, router),
         notifier=notifier,
-        repo_root=(cfg.path.parent if cfg.path else None),
+        repo_root=_repo_root(cfg),
     )
     return conn, agent
 

@@ -525,6 +525,14 @@ class SelfHealTest(unittest.TestCase):
         self.assertIn("commit", commands[1])
         self.assertFalse(any("push" in command for command in commands))
 
+    def test_cli_repo_root_resolves_project_root(self):
+        from agentcal.cli import _repo_root
+
+        config = self.repo / "config" / "agentcal.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("[core]\n", encoding="utf-8")
+        self.assertEqual(_repo_root(replace(self.cfg, path=config)), self.repo.resolve())
+
     def test_subprocess_runner_needs_a_test_module(self):
         result = SubprocessTestRunner(self.repo, self.cfg).run(
             ["src/agentcal/agents/marketing.py"], []
