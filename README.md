@@ -5,7 +5,7 @@ A local-first, privacy-focused AI Agent platform driven purely by Google Calenda
 ## Status: MVP (M0-M3) implemented
 
 Design baseline: `AgentCal 平台架构设计方案 v4.0.md` in the project root (one level up, next to the v3.0 PDF).
-514 tests, stdlib `unittest`, no network required for the suite.
+519 tests, stdlib `unittest`, no network required for the suite.
 
 Calendar items carry an `ac` marker. Intake accepts `[ac]`, `(ac)`, `ac:`, `ac)`, `【ac】` and similar
 forms, strips it from the task title, and projection rewrites the summary to the canonical `ac: <title>`.
@@ -44,6 +44,11 @@ If no safe patch can be produced, Telegram receives a detailed failure report an
 A passing patch stays on disk **uncommitted** until you press A or B; C reverts it first.
 Workers are separate short-lived processes, so a committed patch is picked up by the
 next run without restarting the supervisor.
+
+Calendar retry notices are rate-limited by design: defers shorter than 5 minutes do
+not create one, and repeated defers of the same task update a single stable notice
+event instead of adding a new one. Old notice clutter can be removed with
+`agentcal clean-notices --yes`.
 
 The repair LLM uses OpenRouter by default (`[self-heal]` in `config/agentcal.example.toml`):
 `model = "deepseek/deepseek-v4.1-flash-1017"` is the default and the fallback, while
@@ -211,6 +216,7 @@ cat artifacts/run_*/scan-*.json
 | `tick --once [--offline] [--local] [--llm]` | one supervisor cycle (poll -> apply -> execute -> project -> notify) |
 | `serve [--offline] [--llm] [--poll-timeout N]` | long-running loop |
 | `status` | task states, pending approvals, outbox sizes |
+| `clean-notices [--since ISO] [--yes]` | delete `[Agent] 自动重试` calendar notices (dry-run by default) |
 | `approve/deny/retry TASK_ID` | human decisions |
 | `calibrate labels.jsonl --llm` | accuracy per confidence bucket + suggested thresholds |
 | `auth login/status` | Google OAuth (loopback + PKCE); token stored in Keychain |
@@ -258,7 +264,7 @@ src/agentcal/
   browser/    profile.py humanizer.py grounding.py vision.py
   selfheal.py                                  # failure monitor -> LLM patch -> tests -> A/B/C
   voice.py cli.py
-tests/                                          # 514 tests
+tests/                                          # 519 tests
 docs/adr/                                       # 0001 truth source, 0002 envelope, 0003 CDP
 ```
 

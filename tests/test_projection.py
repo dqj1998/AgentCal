@@ -90,6 +90,33 @@ class ProjectionTest(unittest.TestCase):
         self.assertTrue(notice["id"].startswith("agentcal"))
         self.assertEqual(self.cal.calls["insert"], 1)
 
+    def test_repeated_retries_update_one_notice_event(self):
+        task_id = insert_task(
+            self.conn, self.cfg, task_id="tsk_retry", state="pending",
+            not_before="2026-01-02T09:00:00Z",
+        )
+        self.conn.execute(
+            "INSERT INTO projection_outbox(task_id, kind, attempts, next_attempt_at, last_error) "
+            "VALUES(?, 'retry_notice', 0, ?, NULL)",
+            (task_id, "2026-01-01T09:00:00Z"),
+        )
+        self.assertEqual(self.projector.flush(), 1)
+        self.assertEqual(self.cal.calls["insert"], 1)
+        self.conn.execute(
+            "UPDATE tasks SET not_before='2026-01-02T10:00:00Z' WHERE id=?", (task_id,)
+        )
+        self.conn.execute(
+            "INSERT INTO projection_outbox(task_id, kind, attempts, next_attempt_at, last_error) "
+            "VALUES(?, 'retry_notice', 0, ?, NULL)",
+            (task_id, "2026-01-01T08:59:00Z"),
+        )
+        self.assertEqual(self.projector.flush(), 1)
+        notices = [e for e in self.cal.events.values() if "[Agent]" in (e.get("summary") or "")]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["start"]["dateTime"], "2026-01-02T10:00:00Z")
+        self.assertEqual(self.cal.calls["insert"], 1)
+        self.assertEqual(self.cal.calls["patch"], 1)
+
     def test_notice_calendar_can_be_overridden(self):
         cfg = replace(
             self.cfg, core=replace(self.cfg.core, notice_calendar_id="notices@example.com")

@@ -37,6 +37,7 @@ class CalendarTransport(Protocol):
     def get_event(self, calendar_id: str, event_id: str) -> dict: ...
     def patch_event(self, calendar_id: str, event_id: str, body: dict, etag: str) -> dict: ...
     def insert_event(self, calendar_id: str, body: dict) -> dict: ...
+    def delete_event(self, calendar_id: str, event_id: str) -> None: ...
 
 
 class HttpCalendarTransport:
@@ -130,3 +131,11 @@ class HttpCalendarTransport:
         data = response.json()
         data.setdefault("etag", response.headers.get("ETag", ""))
         return data
+
+    def delete_event(self, calendar_id: str, event_id: str) -> None:
+        response = self._client.delete(
+            f"{self._base}/calendars/{calendar_id}/events/{event_id}",
+            params={"sendUpdates": "none"},
+            headers=self._headers(),
+        )
+        self._check(response)

@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import webbrowser
+from datetime import timedelta
 from pathlib import Path
 
 import httpx
@@ -30,7 +31,7 @@ from .llm.openrouter import OpenRouterRouter
 from .llm.router import LlmRouter
 from .notifier import TelegramNotifier
 from .poller import CalendarPoller
-from .projector import CalendarProjector
+from .projector import NOTICE_MARKER, CalendarProjector
 from .runner.rpc import LocalRunner, WorkerRunner
 from .scheduler import Scheduler
 from .selfheal import LlmProposalProvider, SelfHealAgent
@@ -645,6 +646,44 @@ def cmd_selfheal(args) -> int:
     return 2
 
 
+def cmd_clean_notices(args) -> int:
+    """Delete agent-created retry notice events from the calendar."""
+    cfg = load(args.config)
+    conn = connect(cfg.core.db_path)
+    migrate(conn)
+    transport = HttpCalendarTransport(make_client(), _token_provider(cfg, utcnow))
+    calendar = cfg.core.notice_calendar_id or cfg.core.calendar_id
+    since = args.since or iso(utcnow() - timedelta(days=30))
+    notices = []
+    page = None
+    while True:
+        data = transport.list_events(
+            calendar, time_min=since, page_token=page, max_results=250
+        )
+        for event in data.get("items") or []:
+            summary = event.get("summary") or ""
+            if "[Agent]" not in summary or NOTICE_MARKER not in (event.get("description") or ""):
+                continue
+            notices.append((event["id"], summary[:80]))
+        page = data.get("nextPageToken")
+        if not page:
+            break
+    if not args.yes:
+        print(f"dry-run: {len(notices)} agent retry notices since {since}")
+        for event_id, summary in notices[:10]:
+            print(f"  {event_id} | {summary}")
+        return 0
+    deleted = 0
+    for event_id, _summary in notices:
+        try:
+            transport.delete_event(calendar, event_id)
+            deleted += 1
+        except Exception as exc:  # noqa: BLE001 - one bad event must not stop cleanup
+            logging.warning("notice delete failed %s: %s", event_id, exc)
+    print(f"deleted={deleted} of {len(notices)} from calendar={calendar}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser("agentcal")
     parser.add_argument("--config", default="config/agentcal.toml")
@@ -789,6 +828,11 @@ def build_parser() -> argparse.ArgumentParser:
     q = forms_sub.add_parser("allow", help="trust a candidate domain for discovery")
     q.add_argument("domain")
     q.set_defaults(func=cmd_forms)
+
+    p = sub.add_parser("clean-notices", help="delete [Agent] retry-notice events from the calendar")
+    p.add_argument("--since", default=None, help="UTC ISO time; default 30 days ago")
+    p.add_argument("--yes", action="store_true", help="actually delete (default is dry-run)")
+    p.set_defaults(func=cmd_clean_notices)
 
     p = sub.add_parser("selfheal", help="inspect and decide automated failure repairs")
     heal_sub = p.add_subparsers(dest="selfheal_command", required=True)

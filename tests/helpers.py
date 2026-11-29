@@ -91,7 +91,7 @@ class FakeCalendar:
         self.patch_conflicts_remaining = 0
         self.invalid_sync_once = False
         self.rate_limit_once = False
-        self.calls = {"list": 0, "get": 0, "patch": 0, "insert": 0}
+        self.calls = {"list": 0, "get": 0, "patch": 0, "insert": 0, "delete": 0}
 
     def _stamp(self, event: dict) -> dict:
         self.version += 1
@@ -137,6 +137,10 @@ class FakeCalendar:
             raise CalendarError("not found", 404)
         return dict(self.events[event_id])
 
+    def delete_event(self, calendar_id: str, event_id: str) -> None:
+        self.calls["delete"] += 1
+        self.events.pop(event_id, None)
+
     def patch_event(self, calendar_id: str, event_id: str, body: dict, etag: str) -> dict:
         self.calls["patch"] += 1
         if self.patch_conflicts_remaining > 0:
@@ -145,7 +149,9 @@ class FakeCalendar:
         event = self.events[event_id]
         if etag and etag != event["etag"]:
             raise PreconditionFailed("etag mismatch", 412)
-        event.update({k: v for k, v in body.items() if k in ("description", "colorId", "summary")})
+        event.update(
+            {k: v for k, v in body.items() if k in ("description", "colorId", "summary", "start", "end")}
+        )
         return dict(self._stamp(event))
 
 
