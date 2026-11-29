@@ -26,12 +26,14 @@ VALID = {"summary": "ok"}
 
 
 class FakeOpenRouter:
-    def __init__(self, *, answer=None, answers=None, rankings=None, models=None, fail_rankings=False):
+    def __init__(self, *, answer=None, answers=None, rankings=None, models=None, fail_rankings=False,
+                 finish_reason=None):
         self.answer = answer or VALID
         self.answers = list(answers or [])
         self.rankings = rankings or ""
         self.models = models if models is not None else []
         self.fail_rankings = fail_rankings
+        self.finish_reason = finish_reason
         self.calls: list[tuple[str, str, dict]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -45,7 +47,7 @@ class FakeOpenRouter:
             return httpx.Response(
                 200,
                 json={
-                    "choices": [{"message": {"content": content}}],
+                    "choices": [{"message": {"content": content}, "finish_reason": self.finish_reason}],
                     "usage": {"prompt_tokens": 100, "completion_tokens": 20},
                 },
             )
@@ -93,7 +95,7 @@ class OpenRouterTest(unittest.TestCase):
         self.assertEqual(fmt["json_schema"]["schema"]["required"], ["summary"])
         self.assertFalse(fmt["json_schema"]["schema"]["additionalProperties"])
         self.assertTrue(payload["provider"]["require_parameters"])
-        self.assertEqual(payload["max_tokens"], 3000)
+        self.assertEqual(payload["max_tokens"], 8000)
 
     def test_auth_and_attribution_headers_are_sent(self):
         api = FakeOpenRouter()
@@ -117,6 +119,13 @@ class OpenRouterTest(unittest.TestCase):
         posts = [call for call in api.calls if call[1].endswith("chat/completions")]
         self.assertEqual(len(posts), 2)
         self.assertIn("不符合 schema", posts[-1][2]["messages"][-1]["content"])
+
+    def test_truncated_completion_is_reported_clearly(self):
+        api = FakeOpenRouter(answer='{"summary":', finish_reason="length")
+        router = self._router(api)
+        with self.assertRaises(LlmUnavailable) as ctx:
+            router.generate([{"role": "user", "content": "x"}], SCHEMA)
+        self.assertIn("max_tokens_exceeded", str(ctx.exception))
 
     def test_http_error_becomes_llm_unavailable(self):
         def fail(request: httpx.Request):

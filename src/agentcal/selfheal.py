@@ -401,7 +401,7 @@ class SelfHealAgent:
                 for path in sorted(directory.rglob("*")):
                     if path.is_file() and str(path.relative_to(self.repo_root)) not in candidates:
                         candidates.append(str(path.relative_to(self.repo_root)))
-        return candidates[:12]
+        return candidates[:8]
 
     def _context(self, group: FailureGroup, instruction: str) -> dict:
         allowed = [
@@ -411,7 +411,7 @@ class SelfHealAgent:
         sources = {}
         for rel in self._candidate_files(group):
             try:
-                sources[rel] = (self.repo_root / rel).read_text(encoding="utf-8")[:12000]
+                sources[rel] = (self.repo_root / rel).read_text(encoding="utf-8")[:6000]
             except OSError:
                 continue
         return {
