@@ -231,6 +231,12 @@ class SelfHealTest(unittest.TestCase):
                 self.agent._validate(proposal)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM self_heal_runs").fetchone()[0], 0)
 
+    def test_test_file_next_to_source_is_relocated_into_tests(self):
+        proposal = self._proposal()
+        proposal["tests"][0]["path"] = "src/agentcal/agents/test_marketing_no_source.py"
+        validated = self.agent._validate(proposal)
+        self.assertEqual(list(validated.tests), ["tests/test_marketing_no_source.py"])
+
     def test_semantic_rejection_gets_one_retry_with_feedback(self):
         bad = self._proposal()
         bad["target_file"] = "config/playbooks/missing.toml"
