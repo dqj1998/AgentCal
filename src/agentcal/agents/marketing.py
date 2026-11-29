@@ -32,7 +32,7 @@ def _links_path(settings: dict, task: dict) -> Path:
 # note.com is a Japanese publication, so "publish the attached MD" never applies.
 REWRITE_OUTLETS = frozenset({"note"})
 
-FILE_REFERENCE = re.compile(r"(附件|文件|md|markdown|attached|attachment)", re.I)
+FILE_REFERENCE = re.compile(r"(附件|上传文件|上传的文件|文件附件|\bmd\b|\bmarkdown\b|attached|attachment)", re.I)
 REWRITE_INTENT = re.compile(
     r"(扩展|扩写|改写|重写|生成|撰写|创作|润色|优化|缩短|精简|总结|摘要|翻译|改编|延长|"
     r"expand|generate|rewrite|revise|polish|summari[sz]e|translate|adapt|shorten)",
