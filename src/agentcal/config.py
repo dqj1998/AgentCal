@@ -207,7 +207,7 @@ class SelfHealConfig:
     top_model_url: str = "https://openrouter.ai/rankings.md"
     model_refresh_hours: int = 48
     openrouter_timeout_s: float = 90.0
-    openrouter_max_tokens: int = 8000
+    openrouter_max_tokens: int = 32768
 
 
 @dataclass(frozen=True)
