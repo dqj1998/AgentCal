@@ -372,4 +372,6 @@ top_model_url = "https://openrouter.ai/rankings.md"
 # Among the 3 most-used models, pick the cheapest (prompt + completion price).
 # Re-check every 48 hours; a failed check keeps the current model and retries later.
 model_refresh_hours = 48
-openrouter_timeout_s = 120.0
+openrouter_timeout_s = 90.0
+# Bound generation time: an unbounded patch+test reply can hang the loop for minutes.
+openrouter_max_tokens = 3000

@@ -93,6 +93,7 @@ class OpenRouterTest(unittest.TestCase):
         self.assertEqual(fmt["json_schema"]["schema"]["required"], ["summary"])
         self.assertFalse(fmt["json_schema"]["schema"]["additionalProperties"])
         self.assertTrue(payload["provider"]["require_parameters"])
+        self.assertEqual(payload["max_tokens"], 3000)
 
     def test_auth_and_attribution_headers_are_sent(self):
         api = FakeOpenRouter()
@@ -228,7 +229,8 @@ class OpenRouterTest(unittest.TestCase):
             "auto_select_top = false\n"
             'top_model_url = "https://openrouter.ai/rankings.md"\n'
             "model_refresh_hours = 12\n"
-            "openrouter_timeout_s = 90.0\n",
+            "openrouter_timeout_s = 90.0\n"
+            "openrouter_max_tokens = 2500\n",
             encoding="utf-8",
         )
         cfg = load(path)
@@ -236,6 +238,7 @@ class OpenRouterTest(unittest.TestCase):
         self.assertFalse(cfg.self_heal.auto_select_top)
         self.assertEqual(cfg.self_heal.model_refresh_hours, 12)
         self.assertEqual(cfg.self_heal.openrouter_timeout_s, 90.0)
+        self.assertEqual(cfg.self_heal.openrouter_max_tokens, 2500)
 
 
 if __name__ == "__main__":
