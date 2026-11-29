@@ -395,16 +395,13 @@ class SelfHealAgent:
             outlet_file = f"src/agentcal/agents/outlets/{outlet}.py"
             if (self.repo_root / outlet_file).is_file() and outlet_file not in candidates:
                 candidates.append(outlet_file)
-        if not candidates:
-            # Config files are only a last resort: including whole playbooks and
-            # product profiles bloats the prompt and causes truncated answers.
-            for prefix in self.cfg.self_heal.allowed_config_prefixes:
-                directory = self.repo_root / prefix
-                if directory.is_dir():
-                    for path in sorted(directory.rglob("*")):
-                        if path.is_file():
-                            candidates.append(str(path.relative_to(self.repo_root)))
-        return candidates[:4]
+        for prefix in self.cfg.self_heal.allowed_config_prefixes:
+            directory = self.repo_root / prefix
+            if directory.is_dir():
+                for path in sorted(directory.rglob("*")):
+                    if path.is_file() and str(path.relative_to(self.repo_root)) not in candidates:
+                        candidates.append(str(path.relative_to(self.repo_root)))
+        return candidates[:12]
 
     def _context(self, group: FailureGroup, instruction: str) -> dict:
         allowed = [
@@ -414,7 +411,7 @@ class SelfHealAgent:
         sources = {}
         for rel in self._candidate_files(group):
             try:
-                sources[rel] = (self.repo_root / rel).read_text(encoding="utf-8")[:4000]
+                sources[rel] = (self.repo_root / rel).read_text(encoding="utf-8")[:12000]
             except OSError:
                 continue
         return {

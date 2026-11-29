@@ -60,7 +60,7 @@ class OpenRouterRouter:
         cache_hours: int = 48,
         top_n: int = 3,
         timeout_s: float = 90.0,
-        max_tokens: int = 8000,
+        max_tokens: int = 32768,
         app_title: str = "AgentCal-SelfHeal",
     ):
         self.client = client
@@ -80,6 +80,7 @@ class OpenRouterRouter:
         self._model: str | None = None
         self._selected_at: str | None = None
         self._pricing: dict[str, dict] = {}
+        self._model_caps: dict[str, int] = {}
 
     # ------------------------------------------------------------------ model
     @property
@@ -180,6 +181,12 @@ class OpenRouterRouter:
                 continue
             supported[model_id] = list(item.get("supported_parameters") or [])
             pricing[model_id] = dict(item.get("pricing") or {})
+            try:
+                self._model_caps[model_id] = int(
+                    (item.get("top_provider") or {}).get("max_completion_tokens") or 0
+                )
+            except (TypeError, ValueError):
+                self._model_caps[model_id] = 0
         return supported, pricing
 
     # ------------------------------------------------------------------- call
@@ -204,6 +211,10 @@ class OpenRouterRouter:
         repair: int = 1,
     ) -> tuple[dict, float]:
         chosen = model or self.selected_model()
+        # Match the selected model's own completion ceiling, bounded by the
+        # configured ceiling so a 900k-token model cannot request a 900k reply.
+        model_cap = self._model_caps.get(chosen, 0)
+        token_limit = min(model_cap, self.max_tokens) if model_cap > 0 else self.max_tokens
         schema_strict = strict_schema(schema)
         current = list(messages)
         if not any(message.get("role") == "system" for message in current):
@@ -216,7 +227,7 @@ class OpenRouterRouter:
                 "messages": current,
                 "stream": False,
                 "temperature": 0,
-                "max_tokens": self.max_tokens,
+                "max_tokens": token_limit,
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {
@@ -242,7 +253,7 @@ class OpenRouterRouter:
             choice = (data.get("choices") or [{}])[0]
             if choice.get("finish_reason") == "length":
                 raise LlmUnavailable(
-                    f"max_tokens_exceeded:{self.max_tokens}: raise [self-heal] openrouter_max_tokens"
+                    f"max_tokens_exceeded:{token_limit}: raise [self-heal] openrouter_max_tokens"
                 )
             content = (choice.get("message") or {}).get("content") or ""
             try:

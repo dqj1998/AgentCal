@@ -95,7 +95,7 @@ class OpenRouterTest(unittest.TestCase):
         self.assertEqual(fmt["json_schema"]["schema"]["required"], ["summary"])
         self.assertFalse(fmt["json_schema"]["schema"]["additionalProperties"])
         self.assertTrue(payload["provider"]["require_parameters"])
-        self.assertEqual(payload["max_tokens"], 8000)
+        self.assertEqual(payload["max_tokens"], 32768)
 
     def test_auth_and_attribution_headers_are_sent(self):
         api = FakeOpenRouter()
@@ -119,6 +119,21 @@ class OpenRouterTest(unittest.TestCase):
         posts = [call for call in api.calls if call[1].endswith("chat/completions")]
         self.assertEqual(len(posts), 2)
         self.assertIn("不符合 schema", posts[-1][2]["messages"][-1]["content"])
+
+    def test_token_limit_follows_model_completion_ceiling(self):
+        api = FakeOpenRouter(
+            rankings="1. [X](https://openrouter.ai/tencent/hy4-flash) — 1T\n",
+            models=[{
+                "id": "tencent/hy4-flash",
+                "supported_parameters": ["response_format"],
+                "pricing": {},
+                "top_provider": {"max_completion_tokens": 1024},
+            }],
+        )
+        router = self._router(api, auto_select_top=True)
+        router.generate([{"role": "user", "content": "x"}], SCHEMA)
+        post = [call for call in api.calls if call[1].endswith("chat/completions")][-1]
+        self.assertEqual(post[2]["max_tokens"], 1024)
 
     def test_truncated_completion_is_reported_clearly(self):
         api = FakeOpenRouter(answer='{"summary":', finish_reason="length")

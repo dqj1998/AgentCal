@@ -373,5 +373,6 @@ top_model_url = "https://openrouter.ai/rankings.md"
 # Re-check every 48 hours; a failed check keeps the current model and retries later.
 model_refresh_hours = 48
 openrouter_timeout_s = 90.0
-# Bound generation time: an unbounded patch+test reply can hang the loop for minutes.
-openrouter_max_tokens = 8000
+# Maximum completion tokens. The selected model's own completion ceiling is used
+# when smaller; top-3 models allow 65k+, so 32k comfortably fits a patch + tests.
+openrouter_max_tokens = 32768
