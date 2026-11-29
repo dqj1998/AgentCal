@@ -661,6 +661,8 @@ def cmd_clean_notices(args) -> int:
             calendar, time_min=since, page_token=page, max_results=250
         )
         for event in data.get("items") or []:
+            if event.get("status") == "cancelled":
+                continue  # list_events defaults to showDeleted=true
             summary = event.get("summary") or ""
             if "[Agent]" not in summary or NOTICE_MARKER not in (event.get("description") or ""):
                 continue
