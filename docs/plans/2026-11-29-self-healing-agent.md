@@ -69,9 +69,18 @@ self_heal_runs（新表，去重/冷却/决策状态）
     上下文 1,048,576、支持 `response_format`/`structured_outputs`；该接口不含使用量字段。
 - 实现：`llm/openrouter.py` 提供与 `LlmRouter.generate()` 同签名的后端；严格 schema 转换
   （全部属性 required + `additionalProperties:false`）、一次修复重试、`llm_calls` 记账；
-  排名解析 + 支持参数过滤 + 24h 缓存；失败回落到配置的 DeepSeek 默认模型。
+  排名解析 + 支持参数过滤 + 缓存；失败回落到配置的 DeepSeek 默认模型。
 - 实测：真实 key 的一次最小调用返回 `{"answer":"OK"}`，选中模型即
   `deepseek/deepseek-v4.1-flash-1017`。
+
+### 2026-11-29 再追加：选模策略
+
+- 用户要求：改为「用户最多的前三种里挑最便宜的」，并且每 48 小时重新检测并切换。
+- 实现：取 `rankings.md` 前 3 名，用 `/api/v1/models` 的 `prompt + completion` 单价
+  排序（并列时保留更靠前的排名），只考虑支持结构化输出的模型；内存与磁盘缓存均为
+  `model_refresh_hours = 48`，到期后下一次调用自动重新检测并切换，失败则沿用旧模型。
+- 实测：当前前 3 名中价格最低的是 `tencent/hy4-flash`
+  （prompt 0.000000035 + completion 0.0000001405），代码选中结果与之一致。
 
 ## 改动清单
 

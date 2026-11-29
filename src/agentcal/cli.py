@@ -72,7 +72,7 @@ def _selfheal_provider(cfg, conn, clock, router):
                 model=spec.model,
                 auto_select_top=spec.auto_select_top,
                 top_model_url=spec.top_model_url,
-                cache_hours=spec.top_model_cache_hours,
+                cache_hours=spec.model_refresh_hours,
                 timeout_s=spec.openrouter_timeout_s,
             )
             return LlmProposalProvider(remote)
