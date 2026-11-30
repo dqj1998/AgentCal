@@ -5,7 +5,7 @@ A local-first, privacy-focused AI Agent platform driven purely by Google Calenda
 ## Status: MVP (M0-M3) implemented
 
 Design baseline: `AgentCal 平台架构设计方案 v4.0.md` in the project root (one level up, next to the v3.0 PDF).
-519 tests, stdlib `unittest`, no network required for the suite.
+531 tests, stdlib `unittest`, no network required for the suite.
 
 Calendar items carry an `ac` marker. Intake accepts `[ac]`, `(ac)`, `ac:`, `ac)`, `【ac】` and similar
 forms, strips it from the task title, and projection rewrites the summary to the canonical `ac: <title>`.
@@ -16,7 +16,9 @@ role agent uses, not agents themselves. X and Bluesky publish a thread when the 
 `---`. One task targets exactly one outlet so a retry never republishes a platform that already
 succeeded. Set `[agents.marketing] primary_outlet = "medium"` to publish that outlet first: sibling
 tasks wait (bounded by `primary_wait_s`) until its URL lands in `artifacts/links/<event>.json`, then
-include it in their copy; the primary is also created first in fan-out order. When a brief asks for
+include it in their copy. If no URL arrives before the deadline, the sibling blocks with
+`primary_link_missing:<outlet>` instead of publishing without the link; the primary is also created
+first in fan-out order. When a brief asks for
 cover art and no image was attached, one cover is generated via `[llm] image_model` (OpenRouter,
 default `google/gemini-2.5-flash-image`) and cached at `artifacts/covers/<event>-cover.png` so every
 sibling outlet reuses it; `intent.local_media` paths under `artifacts/` are attached too. The shared
@@ -264,7 +266,7 @@ src/agentcal/
   browser/    profile.py humanizer.py grounding.py vision.py
   selfheal.py                                  # failure monitor -> LLM patch -> tests -> A/B/C
   voice.py cli.py
-tests/                                          # 519 tests
+tests/                                          # 531 tests
 docs/adr/                                       # 0001 truth source, 0002 envelope, 0003 CDP
 ```
 

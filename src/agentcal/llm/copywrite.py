@@ -19,8 +19,11 @@ SYSTEM = (
     "invent facts it does not contain. Never copy, restate, summarize, or explain the brief, and "
     "never mention outlets, character limits, or what you are about to do. When format is "
     "markdown, use real Markdown structure: '##' section headings, '-' bullets and '**bold**'. "
-    "Return JSON only: "
-    "{\"text\": \"...\"}. Do not add markdown fences, explanations, or a trailing newline."
+    "Return JSON only: {\"text\": \"...\", \"title\": \"...\"}. The title must be the "
+    "article's real title inferred from the source, never a PDF header/footer, page number or "
+    "image caption. Do not emit image Markdown or fake image paths; covers are attached "
+    "separately. Keep fenced code blocks and their backticks exactly as written. Do not add "
+    "markdown fences, explanations, or a trailing newline."
 )
 
 MAX_SOURCE_CHARS = 60000
@@ -93,6 +96,7 @@ class Copywriter:
             if not problem:
                 return {
                     "text": text,
+                    "title": self._extract_title(content),
                     "model": self.model,
                     "prompt_tokens": usage[0],
                     "completion_tokens": usage[1],
@@ -146,14 +150,20 @@ class Copywriter:
         )
 
     @staticmethod
-    def _extract(content: str) -> str:
+    def _parse(content: str) -> dict:
         try:
             obj = json.loads(content)
         except json.JSONDecodeError:
-            return ""
-        if not isinstance(obj, dict):
-            return ""
-        return str(obj.get("text") or "").strip()
+            return {}
+        return obj if isinstance(obj, dict) else {}
+
+    @staticmethod
+    def _extract(content: str) -> str:
+        return str(Copywriter._parse(content).get("text") or "").strip()
+
+    @staticmethod
+    def _extract_title(content: str) -> str:
+        return str(Copywriter._parse(content).get("title") or "").strip()
 
     @staticmethod
     def _check(

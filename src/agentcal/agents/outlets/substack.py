@@ -190,12 +190,20 @@ class SubstackOutlet(Outlet):
             session.type_paragraphs(selector, body, click_first=True)
 
     def _set_title(self, session: BrowserSession, selector: str, title: str) -> None:
-        session.fill(selector, title)
-        if self._value(session, selector).strip() != title.strip():
-            # A React editor can swallow one insert_text; one explicit retry.
-            session.fill(selector, title)
-        if self._value(session, selector).strip() != title.strip():
-            raise AgentError("human_required", "substack_title_missing")
+        for attempt in range(3):
+            try:
+                session.fill(selector, title)
+            except Exception:  # noqa: BLE001 - title field can mount after navigation
+                if attempt + 1 >= 3:
+                    raise
+                session.sleep(1.0)
+                continue
+            if self._value(session, selector).strip() == title.strip():
+                return
+            # A React editor can swallow one insert_text; retry briefly.
+            if attempt + 1 < 3:
+                session.sleep(0.5)
+        raise AgentError("human_required", "substack_title_missing")
 
     @staticmethod
     def _click_text(session: BrowserSession, text: str, *, attempts: int = 1) -> None:

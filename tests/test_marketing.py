@@ -6,6 +6,7 @@ from pathlib import Path
 import agentcal.agents.marketing as marketing
 from agentcal.agents.marketing import MarketingAgent
 from agentcal.agents.outlets.base import Outlet
+from agentcal.clock import parse_iso, utcnow
 from agentcal.runner.protocol import AgentError, Step
 
 
@@ -91,6 +92,24 @@ class MarketingTest(unittest.TestCase):
         self.assertEqual(FakeWriter.calls[0]["outlet"], "fake")
         self.assertEqual(FakeWriter.calls[0]["language"], "en")
 
+    def test_llm_title_is_sealed_and_published(self):
+        class TitleWriter(FakeWriter):
+            def write(self, **kwargs):
+                FakeWriter.calls.append(kwargs)
+                return {
+                    "text": "hello copy",
+                    "title": "Real Article Title",
+                    "model": "fake-model",
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                }
+
+        marketing.Copywriter = TitleWriter
+        results = self._run()
+        payload = json.loads(Path(results[0]).read_text())
+        self.assertEqual(payload["article_title"], "Real Article Title")
+        self.assertEqual(self.outlet.seen[0]["title"], "Real Article Title")
+
     def test_published_url_is_shared_with_sibling_outlets(self):
         self.task["event_id"] = "evt_shared"
         self._run()
@@ -124,8 +143,73 @@ class MarketingTest(unittest.TestCase):
         wait = self.tmp / "links" / "evt_expired-medium.wait"
         wait.parent.mkdir(parents=True, exist_ok=True)
         wait.write_text("2020-01-01T00:00:00Z", encoding="utf-8")
-        results = self._run()
-        self.assertEqual(json.loads(Path(results[0]).read_text())["text"], "hello copy")
+        with self.assertRaises(AgentError) as ctx:
+            self._run()
+        self.assertEqual(ctx.exception.error_class, "human_required")
+        self.assertIn("primary_link_missing:medium", str(ctx.exception))
+        self.assertEqual(self.outlet.seen, [])
+        self.assertEqual(list((self.tmp / "copy").glob("*.json")), [])
+        self.assertFalse(wait.exists())
+
+    def test_expired_wait_is_rearmed_on_the_next_attempt(self):
+        self.task["event_id"] = "evt_rearm"
+        self.settings["marketing"] = {"primary_outlet": "medium", "primary_wait_s": 90}
+        wait = self.tmp / "links" / "evt_rearm-medium.wait"
+        wait.parent.mkdir(parents=True, exist_ok=True)
+        wait.write_text("2020-01-01T00:00:00Z", encoding="utf-8")
+        with self.assertRaises(AgentError):
+            self._run()
+        self.assertFalse(wait.exists())
+        with self.assertRaises(AgentError) as ctx:
+            self._run()
+        self.assertEqual(ctx.exception.error_class, "human_required")
+        self.assertIn("defer:retry_after_s=", str(ctx.exception))
+        self.assertIn("waiting_for_medium", str(ctx.exception))
+        self.assertGreater(parse_iso(wait.read_text(encoding="utf-8")), utcnow())
+
+    def test_publish_step_blocks_when_primary_link_is_missing(self):
+        self._run()
+        self.outlet.seen.clear()
+        self.task["event_id"] = "evt_lost_link"
+        self.settings["marketing"] = {"primary_outlet": "medium"}
+        steps = self.agent.steps(self.task)
+        with self.assertRaises(AgentError) as ctx:
+            self.agent.perform(steps[1], {"task": self.task, "settings": self.settings})
+        self.assertEqual(ctx.exception.error_class, "human_required")
+        self.assertIn("primary_link_missing:medium", str(ctx.exception))
+        self.assertEqual(self.outlet.seen, [])
+
+    def test_late_primary_link_is_added_to_sealed_copy(self):
+        self.settings["outlet"]["spec"] = {"max_chars": 200}
+        self._run()
+        self.outlet.seen.clear()
+        self.task["event_id"] = "evt_late"
+        url = "https://medium.com/p/late"
+        links_dir = self.tmp / "links"
+        links_dir.mkdir(parents=True, exist_ok=True)
+        (links_dir / "evt_late.json").write_text(
+            json.dumps({"medium": url}), encoding="utf-8"
+        )
+        self.settings["marketing"] = {"primary_outlet": "medium"}
+        steps = self.agent.steps(self.task)
+        self.agent.perform(steps[1], {"task": self.task, "settings": self.settings})
+        self.assertIn(url, self.outlet.seen[0]["content"])
+        payload = json.loads(next((self.tmp / "copy").glob("*.json")).read_text())
+        self.assertIn(url, payload["text"])
+
+    def test_link_that_cannot_fit_blocks_instead_of_dropping(self):
+        self.task["event_id"] = "evt_fit"
+        self.settings["marketing"] = {"primary_outlet": "medium"}
+        links_dir = self.tmp / "links"
+        links_dir.mkdir(parents=True, exist_ok=True)
+        (links_dir / "evt_fit.json").write_text(
+            json.dumps({"medium": "https://medium.com/p/abcdef"}), encoding="utf-8"
+        )
+        with self.assertRaises(AgentError) as ctx:
+            self._run()
+        self.assertEqual(ctx.exception.error_class, "human_required")
+        self.assertIn("primary_link_does_not_fit:medium", str(ctx.exception))
+        self.assertEqual(self.outlet.seen, [])
 
     def test_medium_link_is_added_to_other_outlets_copy(self):
         self.task["event_id"] = "evt_shared"
@@ -334,13 +418,17 @@ class MarketingTest(unittest.TestCase):
 
     def test_rewrite_intent_keeps_the_writer_path(self):
         source = "# T\n\n## S"
-        self.task["prompt"] = "适当扩写附件内容"
         self.task["source_text"] = "## a.md\n" + source
         self.task["source_text_verbatim"] = source
-        results = self._run()
-        payload = json.loads(Path(results[0]).read_text())
-        self.assertEqual(payload["text"], "hello copy")
-        self.assertEqual(FakeWriter.calls[0]["source"], "## a.md\n" + source)
+        for index, prompt in enumerate(("适当扩写附件内容", "根据各媒体特点调整附件内容")):
+            with self.subTest(prompt=prompt):
+                self.task["id"] = f"tsk_rewrite_{index}"
+                self.task["prompt"] = prompt
+                FakeWriter.calls.clear()
+                results = self._run()
+                payload = json.loads(Path(results[0]).read_text())
+                self.assertEqual(payload["text"], "hello copy")
+                self.assertEqual(FakeWriter.calls[0]["source"], "## a.md\n" + source)
 
     def test_file_reference_without_source_is_human_required(self):
         self.task["prompt"] = "发布附件内容"

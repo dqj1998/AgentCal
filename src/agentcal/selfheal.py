@@ -69,6 +69,7 @@ _SYSTEM = """你是 AgentCal 的维修工程师。给定失败任务、错误分
 3. tests 至少包含一个新测试用例文件路径与完整 Python 源码，必须继承 unittest.TestCase 且至少有一个 test_ 方法，
    能稳定复现该失败并验证修复。测试不得访问网络、系统调用或真实凭据。
 4. diagnosis 说明根因；summary 用一句中文概括改动；suggested_delay_minutes 是建议的重跑等待分钟数。
+5. 回归测试统一放在 tests/；若用 __file__ 定位仓库根目录，请用 parents[1]，因为提交后的测试文件就在 tests/ 下。
 不要编造未出现的路径或 API。"""
 
 _DEFER_DETAIL = re.compile(r"^(?:defer|publish_blocked):retry_after_s=\d+")
@@ -258,6 +259,21 @@ def _safe_relative(value: str) -> str | None:
     if path.is_absolute() or any(part in ("..", "") for part in path.parts):
         return None
     return str(path)
+
+
+def _rebase_relocated_test(content: str, old_rel: str, new_rel: str) -> str:
+    """Keep ``__file__.parents[N]`` pointed at the repo root after test relocation."""
+    old_root = len(PurePosixPath(old_rel).parts) - 1
+    new_root = len(PurePosixPath(new_rel).parts) - 1
+    shift = old_root - new_root
+    if shift <= 0:
+        return content
+
+    def rebase(match: re.Match[str]) -> str:
+        index = int(match.group("index"))
+        return match.group(0) if index < old_root else f"parents[{index - shift}]"
+
+    return re.sub(r"\bparents\[(?P<index>\d+)\]", rebase, content)
 
 
 class SelfHealAgent:
@@ -462,8 +478,10 @@ class SelfHealAgent:
             if not isinstance(item, dict):
                 raise HealError("test_not_object")
             rel = _safe_relative(str(item.get("path") or ""))
+            original_rel = rel
             # Models sometimes place the regression test beside the source.
             # Relocate any test_*.py into tests/ instead of rejecting it.
+            relocated = False
             if (
                 rel is not None
                 and not rel.startswith("tests/")
@@ -471,6 +489,7 @@ class SelfHealAgent:
                 and PurePosixPath(rel).name.startswith("test_")
             ):
                 rel = f"tests/{PurePosixPath(rel).name}"
+                relocated = True
             if (
                 rel is None
                 or not rel.startswith("tests/")
@@ -479,6 +498,8 @@ class SelfHealAgent:
             ):
                 raise HealError(f"test_path_not_allowed:{item.get('path')!r}")
             content = str(item.get("content") or "")
+            if relocated and original_rel is not None:
+                content = _rebase_relocated_test(content, original_rel, rel)
             if not (80 <= len(content) <= 50000):
                 raise HealError("test_bad_length")
             if "unittest.TestCase" not in content or "def test_" not in content:

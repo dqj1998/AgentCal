@@ -261,6 +261,9 @@ class Executor:
                     "primary_outlet": str(
                         getattr(self.cfg.agents.get("marketing"), "primary_outlet", "") or ""
                     ),
+                    "primary_wait_s": int(
+                        getattr(self.cfg.agents.get("marketing"), "primary_wait_s", 600) or 600
+                    ),
                 },
                 "copywrite": {
                     "base_url": self.cfg.llm.copywrite_base_url,

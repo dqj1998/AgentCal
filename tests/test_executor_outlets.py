@@ -6,6 +6,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from agentcal.clock import iso
+from agentcal.config import AgentConfig
 from agentcal.executor import Executor
 from agentcal.fsm import Fsm
 from agentcal.runner.protocol import AgentError
@@ -140,6 +141,25 @@ class ExecutorOutletTest(unittest.TestCase):
         self.assertEqual(request["task"]["outlet"], "telegraph")
         state = self.conn.execute("SELECT state FROM tasks").fetchone()["state"]
         self.assertEqual(state, "success")
+
+    def test_marketing_settings_carry_primary_wait(self):
+        self.cfg = replace(
+            self.cfg,
+            agents={"marketing": AgentConfig(primary_outlet="medium", primary_wait_s=45)},
+        )
+        insert_task(
+            self.conn,
+            self.cfg,
+            agent="marketing",
+            outlet="telegraph",
+            intent={"prompt": "hello", "outlet": "telegraph"},
+        )
+        runner = CaptureRunner()
+        self.assertEqual(self._executor(runner).run_due(1), 1)
+        self.assertEqual(
+            runner.requests[0]["settings"]["marketing"],
+            {"primary_outlet": "medium", "primary_wait_s": 45},
+        )
 
     def test_attachments_are_materialized_into_the_request(self):
         attachments = [{"file_id": "f1", "title": "a.md", "mime_type": "text/markdown"}]
