@@ -16,7 +16,8 @@ _NUMBERED_HEADING = re.compile(r"(?m)^([ \t]*)(\d+[.)])([ \t]+)(?=\S)")
 _MARKDOWN_HEADING = re.compile(r"(?m)^([ \t]*)#{1,6}[ \t]+(?:\d+[.)][ \t]+)?(?=\S)")
 _MARKDOWN_QUOTE = re.compile(r"(?m)^([ \t]*)>[ \t]?(?=\S)")
 _HORIZONTAL_RULE = re.compile(r"(?m)^[ \t]*(?:-{2,}|\*{3,}|_{3,})[ \t]*(?:\n|$)")
-_INLINE_MARKDOWN = re.compile(r"(\*\*|__|\*|_|`)(.+?)\1")
+_INLINE_MARKDOWN = re.compile(r"(\*\*|__|\*|_)(.+?)\1|`([^`\n]+)`")
+_IMAGE_ONLY = re.compile(r"^\s*!\[[^\]]*\]\([^)]*\)\s*$")
 _ZWSP = "\u200b"
 
 # Markdown constructs a rich editor only renders when they arrive as HTML.
@@ -69,7 +70,10 @@ def strip_markdown(text: str) -> str:
     cleaned = _HORIZONTAL_RULE.sub("", text or "")
     cleaned = _MARKDOWN_HEADING.sub(lambda match: match.group(1), cleaned)
     cleaned = _MARKDOWN_QUOTE.sub(lambda match: match.group(1), cleaned)
-    return _INLINE_MARKDOWN.sub(lambda match: match.group(2), cleaned)
+    return _INLINE_MARKDOWN.sub(
+        lambda match: match.group(2) if match.group(2) is not None else match.group(3),
+        cleaned,
+    )
 
 
 def strip_numbered_headings(text: str) -> str:
@@ -212,6 +216,14 @@ def first_line_title(text: str, *, max_len: int = 0) -> tuple[str, str]:
         return "", text
     head, body = parts[0].strip(), parts[1].strip()
     head = _HEADING.sub("", head).strip()
+    # A generated PDF header often arrives as a standalone image line. It is not
+    # an article title; try the next text block instead of stealing that line.
+    while head and _IMAGE_ONLY.match(head):
+        parts = re.split(r"\n\s*\n", body, maxsplit=1)
+        if len(parts) != 2:
+            return "", text
+        head, body = parts[0].strip(), parts[1].strip()
+        head = _HEADING.sub("", head).strip()
     if "\n" in head or not head or not body or (max_len and len(head) > max_len):
         return "", text
     return head, body

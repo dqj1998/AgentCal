@@ -34,7 +34,7 @@ REWRITE_OUTLETS = frozenset({"note"})
 
 FILE_REFERENCE = re.compile(r"(附件|上传文件|上传的文件|文件附件|\bmd\b|\bmarkdown\b|attached|attachment)", re.I)
 REWRITE_INTENT = re.compile(
-    r"(扩展|扩写|改写|重写|生成|撰写|创作|润色|优化|缩短|精简|总结|摘要|翻译|改编|延长|"
+    r"(扩展|扩写|改写|重写|生成|撰写|创作|润色|优化|调整|适配|缩短|精简|总结|摘要|翻译|改编|延长|"
     r"expand|generate|rewrite|revise|polish|summari[sz]e|translate|adapt|shorten)",
     re.I,
 )
@@ -70,13 +70,20 @@ class MarketingAgent(Agent):
             # Siblings only start once the primary outlet has published and
             # shared its link; deferring keeps the attempt budget intact.
             self._wait_for_primary(task, settings)
+            self._require_primary_link(task, settings)
             return self._generate(task, settings)
+        # A sealed copy can predate the primary's URL. Re-link it before the
+        # publish step instead of posting the old text without the reference.
+        primary_url = self._require_primary_link(task, settings)
         outlet = self._outlet_obj(task, settings)
+        content = self._load_copy(task, outlet.name, settings)
+        if primary_url and primary_url not in content:
+            content = self._relink_copy(task, settings, outlet)
         media = task.get("media") or task.get("images") or []
         merged = {
             **ctx,
-            "content": self._load_copy(task, outlet.name, settings),
-            "title": (task.get("title") or "").strip(),
+            "content": content,
+            "title": self._copy_article_title(task, outlet.name, settings) or (task.get("title") or "").strip(),
             "images": task.get("images") or [],
             "media": media,
         }
@@ -118,9 +125,9 @@ class MarketingAgent(Agent):
 
         The shared links file is the only cross-task signal: the primary writes
         its URL there on success. A deferral is a time-based refusal, so the
-        executor requeues the task without spending an attempt. The deadline
-        keeps a failed or human-blocked primary from stalling siblings forever
-        (they then publish without the link, as the brief allows).
+        executor requeues the task without spending an attempt. When the
+        deadline passes without a URL, the marker is cleared so a later retry
+        gets a fresh window; the sibling is then blocked, never published bare.
         """
         primary = self._primary_outlet(settings)
         if not primary or self._outlet_name(task) == primary:
@@ -144,11 +151,45 @@ class MarketingAgent(Agent):
             except OSError:
                 pass
         if now >= deadline:
+            try:
+                path.unlink()
+            except OSError:
+                pass
             return
         retry = max(1, min(30, int((deadline - now).total_seconds())))
         raise AgentError(
             "human_required", f"defer:retry_after_s={retry}:waiting_for_{primary}"
         )
+
+    def _require_primary_link(self, task: dict, settings: dict) -> str:
+        """A configured sibling cannot publish until the primary has a URL."""
+        primary = self._primary_outlet(settings)
+        if not primary or self._outlet_name(task) == primary:
+            return ""
+        url = str(self._read_links(settings, task).get(primary) or "").strip()
+        if not url.startswith(("http://", "https://")):
+            raise AgentError("human_required", f"primary_link_missing:{primary}")
+        return url
+
+    def _relink_copy(self, task: dict, settings: dict, outlet) -> str:
+        """Append a newly landed primary URL to an already sealed copy."""
+        path = self._copy_path(task, outlet.name, settings)
+        text = self._read_copy(path)
+        spec = self._outlet_spec(outlet.name)
+        linked = self._with_published_link(
+            task, settings, outlet, spec, text, outlet_max_chars(outlet.name, spec)
+        )
+        if linked == text:
+            raise AgentError(
+                "human_required", f"primary_link_does_not_fit:{self._primary_outlet(settings)}"
+            )
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["text"] = linked
+        payload["sha256"] = hashlib.sha256(linked.encode()).hexdigest()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+        return linked
 
     @staticmethod
     def _read_links(settings: dict, task: dict) -> dict:
@@ -177,11 +218,18 @@ class MarketingAgent(Agent):
     def _with_published_link(
         self, task: dict, settings: dict, outlet, spec: dict, text: str, limit: int
     ) -> str:
-        """Add the primary outlet's link when available; skip if it would not fit."""
+        """Add the primary link when available; never drop a required one silently."""
         primary = self._primary_outlet(settings) or "medium"
         url = str(self._read_links(settings, task).get(primary) or "").strip()
         if not url or outlet.name == primary or not url.startswith(("http://", "https://")):
             return text
+        required = bool(self._primary_outlet(settings))
+
+        def no_fit() -> str:
+            if required:
+                raise AgentError("human_required", f"primary_link_does_not_fit:{primary}")
+            return text
+
         full_note = f"Read the full story: {url}"
         short_note = f"Full story: {url}"
         outlet_spec = getattr(outlet, "spec", None) or spec or {}
@@ -189,7 +237,7 @@ class MarketingAgent(Agent):
         if is_thread:
             parts = [part.strip() for part in re.split(r"(?m)^[ \t]*---[ \t]*$", text) if part.strip()]
             if not parts:
-                return text
+                return no_fit()
             max_parts = int(
                 outlet_spec.get("thread_max_parts")
                 or getattr(outlet, "thread_max_parts", 0)
@@ -218,8 +266,9 @@ class MarketingAgent(Agent):
                 candidate = "\n\n---\n\n".join(
                     [part.strip() for part in parts[:-1]] + [short_note]
                 )
-                return candidate if outlet.measure(candidate) <= limit else text
-            return text
+                if outlet.measure(candidate) <= limit:
+                    return candidate
+            return no_fit()
         notes = (full_note, short_note)
         for note in notes:
             candidate = text.rstrip() + "\n\n" + note
@@ -234,14 +283,22 @@ class MarketingAgent(Agent):
             head = body[:-1]
             cut = max(head.rfind("."), head.rfind("!"), head.rfind("?"))
             if cut <= 0 or cut < len(body) // 2:
-                return text
+                return no_fit()
             body = body[: cut + 1].rstrip()
-        candidate = body + "\n\n" + short_note if body else text
-        return candidate if outlet.measure(candidate) <= limit else text
+        candidate = body + "\n\n" + short_note if body else no_fit()
+        return candidate if outlet.measure(candidate) <= limit else no_fit()
 
     def _copy_path(self, task: dict, outlet_name: str, settings: dict) -> Path:
         root = Path(settings.get("artifacts_dir") or "artifacts") / "copy"
         return root / f"{safe_name(str(task.get('id') or 'task'))}-{safe_name(outlet_name)}.json"
+
+    def _copy_article_title(self, task: dict, outlet_name: str, settings: dict) -> str:
+        path = self._copy_path(task, outlet_name, settings)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        return str(payload.get("article_title") or "").strip()
 
     def _generate(self, task: dict, settings: dict) -> str:
         outlet = self._outlet_obj(task, settings)
@@ -278,6 +335,7 @@ class MarketingAgent(Agent):
                 candidate = verbatim or source.strip()
                 if not candidate or outlet.measure(candidate) > limit:
                     source_requested = False
+        article_title = ""
         if source_requested:
             text = verbatim or source.strip()
             if not text:
@@ -297,6 +355,7 @@ class MarketingAgent(Agent):
                 length_note=outlet.length_note,
             )
             text = str(result.get("text") or "").strip()
+            article_title = str(result.get("title") or "").strip()
         if not text:
             raise AgentError("policy", "empty_text")
         if contract.require_structure and not markdown_has_heading(text):
@@ -309,6 +368,7 @@ class MarketingAgent(Agent):
             "task_id": task.get("id"),
             "outlet": outlet.name,
             "title": (task.get("title") or "").strip(),
+            "article_title": article_title,
             "language": language,
             "text": text,
             "sha256": hashlib.sha256(text.encode()).hexdigest(),

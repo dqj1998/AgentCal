@@ -76,7 +76,8 @@ domains = ["example.com"]
 # Attachments on the calendar event are downloaded via Drive; OAuth needs drive.readonly.
 [agents.marketing]
 # Medium publishes first so every later outlet can include its link; siblings
-# wait until the link lands in artifacts/links/<event>.json (bounded by primary_wait_s).
+# wait until the link lands in artifacts/links/<event>.json (bounded by primary_wait_s);
+# without that link a sibling blocks with primary_link_missing instead of publishing bare.
 primary_outlet = "medium"
 primary_wait_s = 600
 outlets = ["medium", "x", "bluesky", "linkedin", "telegraph", "devto", "note", "substack"]

@@ -502,6 +502,10 @@ class DeclarativeOutletTest(unittest.TestCase):
             rich_text("Section\n\nA bold word.\n\none\ntwo"),
         )
 
+    def test_rich_text_preserves_fenced_code_backticks(self):
+        line = 'Sample ("Sure" / "```json" / "{")'
+        self.assertEqual(rich_text(line), line)
+
     def test_missing_confirmation_toast_is_tolerated(self):
         def boom(selector, timeout_ms):
             raise TimeoutError("no toast")
@@ -761,6 +765,10 @@ class FirstLineTitleTest(unittest.TestCase):
 
     def test_markdown_heading_marker_is_stripped(self):
         self.assertEqual(first_line_title("## Title\n\nBody"), ("Title", "Body"))
+
+    def test_image_only_first_line_is_not_a_title(self):
+        text = "![Header](header.png)\n\n# Real Title\n\nBody"
+        self.assertEqual(first_line_title(text), ("Real Title", "Body"))
 
     def test_overlong_first_line_is_not_a_title(self):
         text = "x" * 201 + "\n\nBody"

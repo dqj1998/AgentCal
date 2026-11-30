@@ -45,6 +45,7 @@ class AgentConfig:
     # A marketing primary publishes before its siblings, which then share its
     # link (e.g. Medium first, so other outlets can link to the published story).
     primary_outlet: str = ""
+    primary_wait_s: int = 600
 
 
 @dataclass(frozen=True)
@@ -336,6 +337,7 @@ def _agents(raw: dict) -> dict[str, AgentConfig]:
             actions=tuple(section.get("actions", ())),
             outlets=tuple(section.get("outlets", ())),
             primary_outlet=str(section.get("primary_outlet", "") or ""),
+            primary_wait_s=int(section.get("primary_wait_s", 600) or 600),
         )
     return out
 

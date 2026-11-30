@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import re
+from io import BytesIO
 from pathlib import Path
 from typing import Callable
 
 import httpx
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 
 from .runner.protocol import AgentError
 
@@ -13,6 +16,7 @@ DRIVE_FILES = "https://www.googleapis.com/drive/v3/files"
 MAX_TEXT_CHARS = 60000
 MAX_IMAGE_BYTES = 20_000_000
 MAX_VIDEO_BYTES = 100_000_000
+MAX_PDF_BYTES = 20_000_000
 MAX_ATTACHMENTS = 8
 TEXT_SUFFIXES = (
     ".md", ".markdown", ".txt", ".json", ".csv", ".html", ".htm", ".xml", ".yaml", ".yml"
@@ -29,12 +33,22 @@ def _is_text(mime: str, title: str) -> bool:
     return Path(title).suffix.lower() in TEXT_SUFFIXES
 
 
+def _is_pdf(mime: str, title: str) -> bool:
+    return mime == "application/pdf" or Path(title).suffix.lower() == ".pdf"
+
+
 def _is_image(mime: str, title: str) -> bool:
     return mime.startswith("image/")
 
 
 def _is_video(mime: str, title: str) -> bool:
     return mime.startswith("video/")
+
+
+def _extract_pdf_text(data: bytes) -> str:
+    reader = PdfReader(BytesIO(data))
+    pages = (page.extract_text() or "" for page in reader.pages)
+    return "\n\n".join(pages)[:MAX_TEXT_CHARS].strip()
 
 
 class AttachmentFetcher:
@@ -69,6 +83,14 @@ class AttachmentFetcher:
             if _is_text(mime, title):
                 data = self._download(file_id, MAX_TEXT_CHARS * 4, title)
                 body = data.decode("utf-8", "replace")
+                texts.append(f"## {title}\n{body}")
+                verbatim.append(body)
+            elif _is_pdf(mime, title):
+                data = self._download(file_id, MAX_PDF_BYTES, title)
+                try:
+                    body = _extract_pdf_text(data)
+                except PdfReadError as exc:
+                    raise AgentError("human_required", f"attachment_pdf_unreadable:{title}") from exc
                 texts.append(f"## {title}\n{body}")
                 verbatim.append(body)
             elif _is_image(mime, title) or _is_video(mime, title):

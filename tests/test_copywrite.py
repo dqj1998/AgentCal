@@ -51,6 +51,21 @@ class CopywriterTest(unittest.TestCase):
         self.assertEqual(result["text"], "hello")
         self.assertEqual((result["prompt_tokens"], result["completion_tokens"]), (10, 4))
 
+    def test_structured_title_is_returned(self):
+        def handler(request):
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"content": json.dumps({"text": "body", "title": "Real Title"})}}
+                    ]
+                },
+            )
+
+        result = self._write(handler)
+        self.assertEqual(result["text"], "body")
+        self.assertEqual(result["title"], "Real Title")
+
     def test_ollama_style_response_is_accepted(self):
         def handler(request):
             return httpx.Response(

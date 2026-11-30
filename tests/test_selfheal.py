@@ -42,6 +42,18 @@ class NoSourceTextRegression(unittest.TestCase):
         self.assertEqual(MarketingAgent().check(), "generated-from-brief")
         self.assertTrue(True)  # deterministic and offline
 """
+RELOCATED_TEST_SOURCE = """import tomllib
+import unittest
+from pathlib import Path
+
+
+class RelocatedPlaybookPathTest(unittest.TestCase):
+    def test_playbook_is_readable_from_repo_root(self):
+        root = Path(__file__).resolve().parents[3]
+        with (root / "config/playbooks/desktop_app.toml").open("rb") as handle:
+            data = tomllib.load(handle)
+        self.assertEqual(data["version"], 1)
+"""
 
 
 class FakeProvider:
@@ -236,6 +248,23 @@ class SelfHealTest(unittest.TestCase):
         proposal["tests"][0]["path"] = "src/agentcal/agents/test_marketing_no_source.py"
         validated = self.agent._validate(proposal)
         self.assertEqual(list(validated.tests), ["tests/test_marketing_no_source.py"])
+
+    def test_relocated_test_still_reads_repo_config(self):
+        playbook = self.repo / "config" / "playbooks" / "desktop_app.toml"
+        playbook.parent.mkdir(parents=True)
+        playbook.write_text("version = 1\n", encoding="utf-8")
+        proposal = self._proposal(test_source=RELOCATED_TEST_SOURCE)
+        proposal["tests"][0]["path"] = "src/agentcal/agents/test_relocated_playbook_path.py"
+        self.provider.proposal = proposal
+        self.agent.tests = SubprocessTestRunner(self.repo, self.cfg, timeout_s=10)
+        self._failed("tsk_fail")
+
+        row = self.agent.propose(self.agent.detect_failures()[0])
+
+        self.assertEqual(row["state"], "ready", row["error"])
+        self.assertEqual(
+            list(json.loads(row["tests_json"])), ["tests/test_relocated_playbook_path.py"]
+        )
 
     def test_semantic_rejection_gets_one_retry_with_feedback(self):
         bad = self._proposal()
